@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LazyFitBike 3D Cockpit &amp; Holographic Visor HUD</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -31,10 +31,10 @@
     #fullmap-container {
       display: none;
       position: absolute;
-      top: 16px;
-      bottom: 74px;
-      left: 310px;
-      right: 14px;
+      top: max(16px, env(safe-area-inset-top, 16px));
+      bottom: max(74px, calc(64px + env(safe-area-inset-bottom, 10px)));
+      left: max(310px, calc(300px + env(safe-area-inset-left, 0px)));
+      right: max(14px, env(safe-area-inset-right, 14px));
       border-radius: 14px;
       border: 2px solid #C8F04A;
       background: #0B1510;
@@ -47,6 +47,7 @@
       height: 100%;
       display: block;
       cursor: crosshair;
+      touch-action: none;
     }
     #map-hint {
       position: absolute;
@@ -103,9 +104,16 @@
       position: absolute;
       top: 10px;
       right: 10px;
+      left: 10px;
       display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
       gap: 6px;
       z-index: 60;
+      pointer-events: none;
+    }
+    #map-controls .map-btn {
+      pointer-events: auto;
     }
     .map-btn {
       background: rgba(11, 21, 16, 0.92);
@@ -119,10 +127,23 @@
       font-weight: 800;
       cursor: pointer;
     }
+    #btn-locate-gps {
+      background: #C8F04A;
+      border-color: #C8F04A;
+      color: #0B1510;
+    }
+    #btn-locate-gps:active {
+      background: #A9D82C;
+      border-color: #F4F7F2;
+    }
     .map-btn:active {
       background: #C8F04A;
       border-color: #C8F04A;
       color: #0B1510;
+    }
+    .map-btn:focus-visible {
+      outline: 2px solid #F4F7F2;
+      outline-offset: 2px;
     }
     #fallback-2d-canvas {
       display: none;
@@ -145,15 +166,15 @@
   <div id="fullmap-container">
     <canvas id="fullmap-canvas"></canvas>
     <div id="map-controls">
-      <button class="map-btn" id="btn-locate-gps" type="button" style="background:#C8F04A;border-color:#C8F04A;color:#0B1510;">My GPS</button>
-      <button class="map-btn" id="btn-zoom-in" type="button">+</button>
-      <button class="map-btn" id="btn-zoom-out" type="button">-</button>
-      <button class="map-btn" id="btn-recenter" type="button">Rider</button>
-      <button class="map-btn" id="btn-clear-pin" type="button">Clear Pin</button>
+      <button class="map-btn" id="btn-locate-gps" type="button" aria-label="Center map on device GPS">My GPS</button>
+      <button class="map-btn" id="btn-zoom-in" type="button" aria-label="Zoom in map">+</button>
+      <button class="map-btn" id="btn-zoom-out" type="button" aria-label="Zoom out map">-</button>
+      <button class="map-btn" id="btn-recenter" type="button" aria-label="Center map on rider">Rider</button>
+      <button class="map-btn" id="btn-clear-pin" type="button" aria-label="Clear selected route pin">Clear Pin</button>
     </div>
     <div id="map-status-banner" role="status" aria-live="polite">
       <span id="map-status-text"></span>
-      <button class="map-btn" id="btn-retry-route" type="button">Retry Route</button>
+      <button class="map-btn" id="btn-retry-route" type="button" aria-label="Retry route request">Retry Route</button>
     </div>
     <div id="map-hint">OpenStreetMap Live View: Tap 'My GPS', drag to pan, or tap any 2 points to build a road route.</div>
   </div>
@@ -184,6 +205,7 @@
       nearestBotLabel: 'Bot C (2.5 W/kg) +12m',
       routeTotalMeters: 4000,
       hasGoogleMapsKey: false,
+      connectionState: 'WAITING_FOR_WATCH',
       wheelRotationRad: 0,
       // Structured Workout State
       isWorkoutActive: false,
@@ -201,6 +223,7 @@
       isWorkoutPaused: false
     };
 
+    let routeIsLoop = false;
     let routeWaypoints = [
       [45.0592, 6.0358, 724],
       [45.0655, 6.0431, 860],
@@ -210,11 +233,11 @@
     ];
 
     const ZONE_COLORS = {
-      1: '#94A3B8', // Zone 1 Gray: Active Recovery
+      1: '#A9BDB0', // Zone 1 Muted Sage: Active Recovery
       2: '#38BDF8', // Zone 2 Blue: Endurance
       3: '#34D399', // Zone 3 Green: Tempo
       4: '#FBBF24', // Zone 4 Amber: Threshold
-      5: '#F43F5E'  // Zone 5 Red: VO2 Max / Anaerobic
+      5: '#FB7185'  // Zone 5 Rose: VO2 Max / Anaerobic
     };
 
     const ZONE_NAMES = {
@@ -291,6 +314,8 @@
       if (total >= 50) {
         state.routeTotalMeters = total;
       }
+      routeIsLoop = wps.length >= 3 &&
+        haversineMetersJs(wps[0][0], wps[0][1], wps[wps.length - 1][0], wps[wps.length - 1][1]) < 40.0;
     }
 
     ensureRouteMetrics(routeWaypoints);
@@ -309,6 +334,7 @@
           routeWaypoints = parsed;
           ensureRouteMetrics(routeWaypoints);
           clearMapStatus();
+          markMapDirty();
           if (!tapStartLatLon) {
             mapViewLat = null;
             mapViewLon = null;
@@ -321,29 +347,45 @@
     };
 
     window.centerMapAtLocation = function(lat, lon, setAsStartPin) {
+      cancelGpsLocateTimer();
       const nLat = Number(lat);
       const nLon = Number(lon);
-      if (isNaN(nLat) || isNaN(nLon)) return;
-      mapViewLat = nLat;
-      mapViewLon = nLon;
+      if (!isFinite(nLat) || !isFinite(nLon)) return;
+      mapViewLat = Math.max(-85.0511, Math.min(85.0511, nLat));
+      mapViewLon = ((((nLon + 180) % 360) + 360) % 360) - 180;
       mapZoom = 15;
+      clearMapStatus();
+      markMapDirty();
       if (setAsStartPin) {
-        tapStartLatLon = [nLat, nLon];
+        tapStartLatLon = [mapViewLat, mapViewLon];
         if (mapHintEl) {
           mapHintEl.textContent =
-            'Centered on your GPS (' + nLat.toFixed(4) + ', ' + nLon.toFixed(4) + ') as Start Pin! Tap any Destination on the map.';
+            'Centered on your GPS (' + mapViewLat.toFixed(4) + ', ' + mapViewLon.toFixed(4) + ') as Start Pin! Tap any Destination on the map.';
         }
       } else if (mapHintEl) {
         mapHintEl.textContent =
-          'Centered on (' + nLat.toFixed(4) + ', ' + nLon.toFixed(4) + '). Tap Start Pin & Destination Pin.';
+          'Centered on (' + mapViewLat.toFixed(4) + ', ' + mapViewLon.toFixed(4) + '). Tap Start Pin & Destination Pin.';
       }
+    };
+
+    window.onMapRouteFailed = function(msg) {
+      if (routeRequestTimerId !== null) {
+        clearTimeout(routeRequestTimerId);
+        routeRequestTimerId = null;
+      }
+      const text = (msg && String(msg).trim()) ? String(msg) : 'Route request failed or timed out.';
+      setMapStatus('error', text);
+      if (mapHintEl) {
+        mapHintEl.textContent = text + ' Tap Retry Route or Clear Pin.';
+      }
+      markMapDirty();
     };
 
     window.updateRideState = function(
       speedKmh, rpm, watts, gradePercent, distanceMeters,
       cameraMode, lat, lon, curvature, isMapModalOpen,
       bpm, wattsPerKg, ftpWatts, powerZone, hrZone, elapsedSeconds, activeRouteName,
-      isDrafting, nearestBotLabel, routeTotalMeters, hasGoogleMapsKey
+      isDrafting, nearestBotLabel, routeTotalMeters, hasGoogleMapsKey, connectionState
     ) {
       state.speedKmh = Number(speedKmh) || 0;
       state.rpm = Number(rpm) || 0;
@@ -351,12 +393,12 @@
       state.gradePercent = Number(gradePercent) || 0;
       state.distanceMeters = Number(distanceMeters) || 0;
       state.cameraMode = cameraMode || 'CHASE';
-      if (lat !== undefined) state.lat = Number(lat) || state.lat;
-      if (lon !== undefined) state.lon = Number(lon) || state.lon;
-      if (curvature !== undefined) state.curvature = Number(curvature) || 0;
+      if (lat !== undefined && isFinite(Number(lat))) state.lat = Number(lat);
+      if (lon !== undefined && isFinite(Number(lon))) state.lon = Number(lon);
+      if (curvature !== undefined && isFinite(Number(curvature))) state.curvature = Number(curvature);
 
       if (bpm !== undefined) state.bpm = Math.max(0, Math.round(Number(bpm) || 0));
-      if (wattsPerKg !== undefined) state.wattsPerKg = Number(wattsPerKg) || 0;
+      if (wattsPerKg !== undefined && isFinite(Number(wattsPerKg))) state.wattsPerKg = Number(wattsPerKg);
       if (ftpWatts !== undefined && Number(ftpWatts) > 0) state.ftpWatts = Number(ftpWatts);
       if (powerZone !== undefined && Number(powerZone) >= 1) state.powerZone = Math.min(5, Math.max(1, Math.round(Number(powerZone))));
       if (hrZone !== undefined && Number(hrZone) >= 1) state.hrZone = Math.min(5, Math.max(1, Math.round(Number(hrZone))));
@@ -364,7 +406,8 @@
       if (activeRouteName) state.activeRouteName = String(activeRouteName);
       if (isDrafting !== undefined) state.isDrafting = Boolean(isDrafting);
       if (nearestBotLabel) state.nearestBotLabel = String(nearestBotLabel);
-      if (routeTotalMeters !== undefined && Number(routeTotalMeters) >= 100) state.routeTotalMeters = Number(routeTotalMeters);
+      if (routeTotalMeters !== undefined && Number(routeTotalMeters) >= 50) state.routeTotalMeters = Number(routeTotalMeters);
+      if (connectionState !== undefined) state.connectionState = String(connectionState || 'LIVE_WATCH');
       if (hasGoogleMapsKey !== undefined) {
         const nextGmp = Boolean(hasGoogleMapsKey);
         if (nextGmp !== state.hasGoogleMapsKey) {
@@ -375,9 +418,12 @@
         }
       }
 
+      const wasInteractiveMap = state.isMapModalOpen || fullMapContainer.style.display === 'block';
       const shouldShowModal = Boolean(isMapModalOpen);
       const shouldShowInteractiveMap = shouldShowModal || state.cameraMode === 'MAP';
-      const targetLeft = shouldShowModal ? '310px' : '14px';
+      const targetLeft = shouldShowModal
+        ? 'max(310px, calc(300px + env(safe-area-inset-left, 0px)))'
+        : 'max(14px, env(safe-area-inset-left, 14px))';
       if (
         shouldShowModal !== state.isMapModalOpen ||
         (fullMapContainer.style.display === 'block') !== shouldShowInteractiveMap ||
@@ -386,7 +432,14 @@
         state.isMapModalOpen = shouldShowModal;
         fullMapContainer.style.left = targetLeft;
         fullMapContainer.style.display = shouldShowInteractiveMap ? 'block' : 'none';
+        if (wasInteractiveMap && !shouldShowInteractiveMap) {
+          clearMapStatus();
+          cancelGpsLocateTimer();
+        }
         resize();
+        markMapDirty();
+      } else if (shouldShowInteractiveMap) {
+        markMapDirty();
       }
     };
 
@@ -402,7 +455,10 @@
       state.workoutStepIndex = Math.max(0, Math.round(Number(stepIdx) || 0));
       state.workoutTotalSteps = Math.max(0, Math.round(Number(totalSteps) || 0));
       state.workoutStepName = stepName ? String(stepName) : '';
-      state.workoutCompliancePercent = Math.min(100, Math.max(0, Number(compliancePct) || 100));
+      const parsedComp = Number(compliancePct);
+      state.workoutCompliancePercent = (compliancePct !== undefined && isFinite(parsedComp))
+        ? Math.min(100, Math.max(0, parsedComp))
+        : 100;
       state.workoutEarnedStars = Math.max(0, Math.round(Number(earnedStars) || 0));
       state.workoutPacingPrompt = prompt ? String(prompt) : '';
       state.workoutIntensityBiasPercent = Math.round(Number(biasPct) || 0);
@@ -410,7 +466,10 @@
     };
 
     // OpenStreetMap 2D Map support (Modal & MAP mode)
-    const osmTileCache = {};
+    const MAX_TILE_CACHE_ENTRIES = 150;
+    const ROUTE_TIMEOUT_MS = 25000;
+    const GPS_LOCATE_TIMEOUT_MS = 12000;
+    const osmTileCache = new Map();
     let tapStartLatLon = null;
     let mapViewLat = null;
     let mapViewLon = null;
@@ -421,6 +480,12 @@
     let dragStartY = 0;
     let dragStartCenterTileX = 0;
     let dragStartCenterTileY = 0;
+    let mapNeedsRedraw = true;
+    let lastMapRenderTime = 0;
+
+    function markMapDirty() {
+      mapNeedsRedraw = true;
+    }
 
     const fullMapContainer = document.getElementById('fullmap-container');
     const fullMapCanvas = document.getElementById('fullmap-canvas');
@@ -431,6 +496,14 @@
     const btnRetryRouteEl = document.getElementById('btn-retry-route');
     let pendingRouteCoords = null;
     let routeRequestTimerId = null;
+    let gpsLocateTimerId = null;
+
+    function cancelGpsLocateTimer() {
+      if (gpsLocateTimerId !== null) {
+        clearTimeout(gpsLocateTimerId);
+        gpsLocateTimerId = null;
+      }
+    }
 
     function setMapStatus(mode, text) {
       if (!mapStatusBannerEl || !mapStatusTextEl || !btnRetryRouteEl) return;
@@ -441,7 +514,7 @@
         mapStatusBannerEl.classList.add('is-loading');
       } else if (mode === 'error') {
         mapStatusTextEl.textContent = text;
-        btnRetryRouteEl.style.display = 'inline-block';
+        btnRetryRouteEl.style.display = pendingRouteCoords ? 'inline-block' : 'none';
         mapStatusBannerEl.classList.add('is-error');
       } else {
         mapStatusTextEl.textContent = '';
@@ -468,6 +541,7 @@
       const loadingMsg = 'Computing ' + engineName + ' route to (' + dLat.toFixed(4) + ', ' + dLon.toFixed(4) + ')...';
       if (mapHintEl) mapHintEl.textContent = loadingMsg;
       setMapStatus('loading', loadingMsg);
+      markMapDirty();
 
       let dispatched = false;
       try {
@@ -479,26 +553,17 @@
         dispatched = false;
       }
 
-      if (!dispatched && !window.AndroidBridge) {
-        routeRequestTimerId = setTimeout(function() {
-          routeRequestTimerId = null;
-          setMapStatus('error', 'Route request failed or timed out.');
-          if (mapHintEl) mapHintEl.textContent = 'Route request failed or timed out. Tap Retry Route or Clear Pin.';
-        }, 6000);
-        return;
-      }
-
       if (!dispatched) {
-        setMapStatus('error', 'Route request failed or timed out.');
-        if (mapHintEl) mapHintEl.textContent = 'Route request failed or timed out. Tap Retry Route or Clear Pin.';
+        setMapStatus('error', 'Route request failed: Android map bridge unavailable.');
+        if (mapHintEl) mapHintEl.textContent = 'Route request failed. Tap Retry Route or Clear Pin.';
         return;
       }
 
       routeRequestTimerId = setTimeout(function() {
         routeRequestTimerId = null;
-        setMapStatus('error', 'Route request failed or timed out.');
-        if (mapHintEl) mapHintEl.textContent = 'Route request failed or timed out. Tap Retry Route or Clear Pin.';
-      }, 6000);
+        setMapStatus('error', 'Route request timed out after 25s.');
+        if (mapHintEl) mapHintEl.textContent = 'Route request timed out. Tap Retry Route or Clear Pin.';
+      }, ROUTE_TIMEOUT_MS);
     }
 
     if (btnRetryRouteEl) {
@@ -517,32 +582,54 @@
 
     document.getElementById('btn-locate-gps').addEventListener('click', function(ev) {
       ev.stopPropagation();
+      cancelGpsLocateTimer();
+      isDraggingMap = false;
+      didPanMoved = false;
       if (mapHintEl) {
         mapHintEl.textContent = 'Requesting your live GPS location...';
       }
       if (window.AndroidBridge && window.AndroidBridge.onLocateMeRequested) {
         window.AndroidBridge.onLocateMeRequested();
+        gpsLocateTimerId = setTimeout(function() {
+          gpsLocateTimerId = null;
+          setMapStatus('error', 'GPS location timed out. Check location permission or signal.');
+          if (mapHintEl) mapHintEl.textContent = 'GPS location timed out. Try again or tap pins manually.';
+        }, GPS_LOCATE_TIMEOUT_MS);
+      } else {
+        setMapStatus('error', 'GPS bridge unavailable.');
       }
     });
     document.getElementById('btn-zoom-in').addEventListener('click', function(ev) {
       ev.stopPropagation();
+      isDraggingMap = false;
+      didPanMoved = false;
       mapZoom = Math.min(18, mapZoom + 1);
+      markMapDirty();
     });
     document.getElementById('btn-zoom-out').addEventListener('click', function(ev) {
       ev.stopPropagation();
+      isDraggingMap = false;
+      didPanMoved = false;
       mapZoom = Math.max(4, mapZoom - 1);
+      markMapDirty();
     });
     document.getElementById('btn-recenter').addEventListener('click', function(ev) {
       ev.stopPropagation();
+      isDraggingMap = false;
+      didPanMoved = false;
       mapViewLat = null;
       mapViewLon = null;
       mapZoom = 15;
+      markMapDirty();
     });
     document.getElementById('btn-clear-pin').addEventListener('click', function(ev) {
       ev.stopPropagation();
+      isDraggingMap = false;
+      didPanMoved = false;
       tapStartLatLon = null;
       clearMapStatus();
       if (mapHintEl) mapHintEl.textContent = defaultMapHintText();
+      markMapDirty();
     });
 
     const fallback2dCanvas = document.getElementById('fallback-2d-canvas');
@@ -552,7 +639,8 @@
       return ((lon + 180) / 360) * Math.pow(2, zoom);
     }
     function latToTileY(lat, zoom) {
-      const rad = (lat * Math.PI) / 180;
+      const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+      const rad = (clamped * Math.PI) / 180;
       return (((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * Math.pow(2, zoom));
     }
     function tileXToLon(tileX, zoom) {
@@ -568,28 +656,41 @@
       const wrappedX = ((x % maxTile) + maxTile) % maxTile;
       if (y < 0 || y >= maxTile) return null;
       const key = z + '/' + wrappedX + '/' + y;
-      const existing = osmTileCache[key];
+      const existing = osmTileCache.get(key);
       if (existing) {
-        if (existing.failedAt && (Date.now() - existing.failedAt > 6000)) {
-          delete osmTileCache[key];
+        if (existing.nextRetryAt && Date.now() >= existing.nextRetryAt && !existing.loadedOk) {
+          osmTileCache.delete(key);
         } else {
+          // Promote in LRU order
+          osmTileCache.delete(key);
+          osmTileCache.set(key, existing);
           return existing;
         }
       }
+      const prevRetry = existing && existing.retryCount ? existing.retryCount : 0;
       const img = new Image();
       img.loadedOk = false;
-      img.triedFallback = false;
-      img.onload = function() { img.loadedOk = true; };
+      img.retryCount = prevRetry;
+      img.nextRetryAt = 0;
+      img.onload = function() {
+        img.loadedOk = true;
+        img.retryCount = 0;
+        img.nextRetryAt = 0;
+        markMapDirty();
+      };
       img.onerror = function() {
-        if (!img.triedFallback) {
-          img.triedFallback = true;
-          img.src = 'https://a.tile.opentopomap.org/' + key + '.png';
-        } else {
-          img.failedAt = Date.now();
-        }
+        img.retryCount = prevRetry + 1;
+        const backoffMs = Math.min(30000, 2000 * Math.pow(2, Math.min(4, img.retryCount - 1)));
+        img.nextRetryAt = Date.now() + backoffMs;
       };
       img.src = 'https://a.tile-cyclosm.openstreetmap.fr/cyclosm/' + key + '.png';
-      osmTileCache[key] = img;
+      osmTileCache.set(key, img);
+      if (osmTileCache.size > MAX_TILE_CACHE_ENTRIES) {
+        const oldestKey = osmTileCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          osmTileCache.delete(oldestKey);
+        }
+      }
       return img;
     }
 
@@ -716,9 +817,11 @@
       targetCtx.lineWidth = 2;
       targetCtx.stroke();
 
+      const pillW = Math.min(310, Math.max(200, boxW - 24));
+      const pillY = boxY + Math.max(12, boxH - 74);
       targetCtx.fillStyle = 'rgba(11, 21, 16, 0.90)';
       targetCtx.beginPath();
-      targetCtx.rect(boxX + 12, boxY + 12, 290, 28);
+      targetCtx.rect(boxX + 10, pillY, pillW, 26);
       targetCtx.fill();
       targetCtx.strokeStyle = '#1E3328';
       targetCtx.lineWidth = 1;
@@ -727,10 +830,11 @@
       targetCtx.font = 'bold 11px sans-serif';
       targetCtx.textAlign = 'left';
       targetCtx.fillText(
-        'GPS LIVE: ' + state.speedKmh.toFixed(1) + ' km/h  |  ' +
-        (state.distanceMeters / 1000).toFixed(2) + ' km  |  ' + state.watts + ' W',
-        boxX + 20,
-        boxY + 30
+        'GPS LIVE: ' + state.speedKmh.toFixed(1) + ' km/h | ' +
+        (state.distanceMeters / 1000).toFixed(2) + ' km | ' + state.watts + ' W',
+        boxX + 18,
+        pillY + 17,
+        pillW - 16
       );
 
       targetCtx.restore();
@@ -755,10 +859,15 @@
         didPanMoved = true;
       }
       if (didPanMoved) {
-        const newTileX = dragStartCenterTileX - dx / 256;
-        const newTileY = dragStartCenterTileY - dy / 256;
-        mapViewLon = tileXToLon(newTileX, mapZoom);
-        mapViewLat = Math.max(-85, Math.min(85, tileYToLat(newTileY, mapZoom)));
+        const rect = fullMapCanvas.getBoundingClientRect();
+        const scaleX = rect.width > 0 ? (fullMapCanvas.width / rect.width) : 1;
+        const scaleY = rect.height > 0 ? (fullMapCanvas.height / rect.height) : 1;
+        const newTileX = dragStartCenterTileX - (dx * scaleX) / 256;
+        const newTileY = dragStartCenterTileY - (dy * scaleY) / 256;
+        const rawLon = tileXToLon(newTileX, mapZoom);
+        mapViewLon = ((((rawLon + 180) % 360) + 360) % 360) - 180;
+        mapViewLat = Math.max(-85.0511, Math.min(85.0511, tileYToLat(newTileY, mapZoom)));
+        markMapDirty();
       }
     }
 
@@ -779,15 +888,23 @@
     fullMapCanvas.addEventListener('touchstart', function(ev) {
       if (ev.touches.length === 1) {
         onMapPointerDown(ev.touches[0].clientX, ev.touches[0].clientY);
+      } else {
+        isDraggingMap = false;
       }
     }, { passive: true });
     fullMapCanvas.addEventListener('touchmove', function(ev) {
       if (ev.touches.length === 1) {
         onMapPointerMove(ev.touches[0].clientX, ev.touches[0].clientY);
+      } else {
+        isDraggingMap = false;
       }
     }, { passive: true });
     fullMapCanvas.addEventListener('touchend', function() {
       onMapPointerUp();
+    }, { passive: true });
+    fullMapCanvas.addEventListener('touchcancel', function() {
+      onMapPointerUp();
+      didPanMoved = false;
     }, { passive: true });
 
     fullMapCanvas.addEventListener('click', function(ev) {
@@ -796,8 +913,10 @@
         return;
       }
       const rect = fullMapCanvas.getBoundingClientRect();
-      const clickX = ev.clientX - rect.left;
-      const clickY = ev.clientY - rect.top;
+      const scaleX = rect.width > 0 ? (fullMapCanvas.width / rect.width) : 1;
+      const scaleY = rect.height > 0 ? (fullMapCanvas.height / rect.height) : 1;
+      const clickX = (ev.clientX - rect.left) * scaleX;
+      const clickY = (ev.clientY - rect.top) * scaleY;
       const zoom = mapZoom;
       const viewLat = mapViewLat !== null ? mapViewLat : state.lat;
       const viewLon = mapViewLon !== null ? mapViewLon : state.lon;
@@ -806,17 +925,23 @@
 
       const clickedTileX = centerTileX + (clickX - fullMapCanvas.width * 0.5) / 256;
       const clickedTileY = centerTileY + (clickY - fullMapCanvas.height * 0.5) / 256;
-      const clickedLat = tileYToLat(clickedTileY, zoom);
-      const clickedLon = tileXToLon(clickedTileX, zoom);
+      const clickedLat = Math.max(-85.0511, Math.min(85.0511, tileYToLat(clickedTileY, zoom)));
+      const rawLon = tileXToLon(clickedTileX, zoom);
+      const clickedLon = ((((rawLon + 180) % 360) + 360) % 360) - 180;
 
       if (!tapStartLatLon) {
         clearMapStatus();
         tapStartLatLon = [clickedLat, clickedLon];
         mapHintEl.textContent =
           'Start Pin set (' + clickedLat.toFixed(4) + ', ' + clickedLon.toFixed(4) + '). Tap Destination Pin.';
+        markMapDirty();
       } else {
         const sLat = tapStartLatLon[0];
         const sLon = tapStartLatLon[1];
+        if (haversineMetersJs(sLat, sLon, clickedLat, clickedLon) < 5.0) {
+          mapHintEl.textContent = 'Destination too close to Start Pin (<5m). Tap farther away.';
+          return;
+        }
         tapStartLatLon = null;
         triggerMapRouteRequest(sLat, sLon, clickedLat, clickedLon);
       }
@@ -842,18 +967,56 @@
     let cyclistGroup, cyclistUpperBody, crankGroup, frontWheel, rearWheel;
     let leftPedal = null, rightPedal = null;
     let leftLegData = null, rightLegData = null;
-    const _upVec = new THREE.Vector3(0, 1, 0);
-    const _tmpDir = new THREE.Vector3();
-    const _tmpQuat = new THREE.Quaternion();
-    const _vecA = new THREE.Vector3();
-    const _vecB = new THREE.Vector3();
+    let _upVec = null;
+    let _tmpDir = null;
+    let _tmpQuat = null;
+    let _vecA = null;
+    let _vecB = null;
+
+    function disposeThreeResources() {
+      if (scene) {
+        scene.traverse(function(obj) {
+          if (obj.geometry) {
+            obj.geometry.dispose();
+          }
+          if (obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (let i = 0; i < mats.length; i++) {
+              const m = mats[i];
+              if (!m) continue;
+              if (m.map) m.map.dispose();
+              if (m.alphaMap) m.alphaMap.dispose();
+              m.dispose();
+            }
+          }
+        });
+      }
+      if (renderer) {
+        renderer.dispose();
+      }
+      scene = null;
+      camera = null;
+      cameraRig = null;
+      visorMesh = null;
+      hudTexture = null;
+    }
 
     function initThree() {
       try {
         if (typeof THREE === 'undefined') {
           console.warn('Three.js not loaded, using fallback 2D engine');
+          threeCanvas.style.display = 'none';
+          fallback2dCanvas.style.display = 'block';
           return false;
         }
+
+        _upVec = new THREE.Vector3(0, 1, 0);
+        _tmpDir = new THREE.Vector3();
+        _tmpQuat = new THREE.Quaternion();
+        _vecA = new THREE.Vector3();
+        _vecB = new THREE.Vector3();
+
+        disposeThreeResources();
 
         renderer = new THREE.WebGLRenderer({
           canvas: threeCanvas,
@@ -877,10 +1040,9 @@
 
           threeCanvas.addEventListener('webglcontextrestored', function() {
             console.info('WebGL context restored. Rebuilding Three.js scene.');
-            initThree();
-            isThreeSupported = true;
-            threeCanvas.style.display = 'block';
-            fallback2dCanvas.style.display = 'none';
+            isThreeSupported = initThree();
+            threeCanvas.style.display = isThreeSupported ? 'block' : 'none';
+            fallback2dCanvas.style.display = isThreeSupported ? 'none' : 'block';
           }, false);
         }
 
@@ -976,8 +1138,12 @@
       }
       // Symmetric local tangent over +-4m clamped inside [0, totalDist] prevents premature turn lead-in
       // and avoids Kotlin/JS bearing index discrepancies
-      const dBack = Math.max(0, pt.wrappedDist - 4.0);
-      const dAhead = Math.min(pt.totalDist, pt.wrappedDist + 4.0);
+      const dBack = routeIsLoop
+        ? ((pt.wrappedDist - 4.0 + pt.totalDist) % pt.totalDist)
+        : Math.max(0, pt.wrappedDist - 4.0);
+      const dAhead = routeIsLoop
+        ? ((pt.wrappedDist + 4.0) % pt.totalDist)
+        : Math.min(pt.totalDist, pt.wrappedDist + 4.0);
       const back = sampleCoordAtDistance(dBack);
       const ahead = sampleCoordAtDistance(dAhead);
       const hasSpan = Math.abs(ahead.lat - back.lat) + Math.abs(ahead.lon - back.lon) > 1e-7;
@@ -1043,20 +1209,20 @@
 
       if (Math.abs(activeDelta) >= 45) {
         return {
-          label: (activeDelta > 0 ? '↱ SHARP RIGHT ' : '↰ SHARP LEFT ') + turnDist + 'M',
-          color: '#F43F5E',
+          label: (activeDelta > 0 ? 'RIGHT ' : 'LEFT ') + turnDist + 'M',
+          color: '#FB7185',
           turnRate: turnRate
         };
       }
       if (Math.abs(activeDelta) >= 14) {
         return {
-          label: (activeDelta > 0 ? '↱ RIGHT TURN ' : '↰ LEFT TURN ') + turnDist + 'M',
+          label: (activeDelta > 0 ? 'RIGHT ' : 'LEFT ') + turnDist + 'M',
           color: '#FBBF24',
           turnRate: turnRate
         };
       }
       return {
-        label: '↑ STRAIGHT ROAD',
+        label: 'STRAIGHT ROAD',
         color: '#34D399',
         turnRate: turnRate
       };
@@ -1114,7 +1280,7 @@
         drawCloudPuff(baseX + 8 * scale, baseY - 10 * scale, 52 * scale, 20 * scale, 0.58);
       }
 
-      // Seamless wrapping mountain ridge helper
+      // Continuous wrapping mountain ridge helper
       function drawMountainLayer(baseY, amp1, amp2, amp3, phase, fillStyleTop, fillStyleBot) {
         const mGrad = sctx.createLinearGradient(0, baseY - amp1 - amp2 - amp3, 0, 570);
         mGrad.addColorStop(0, fillStyleTop);
@@ -1722,7 +1888,7 @@
       collar.position.copy(ubVec(0, 1.125, 0.180));
       collar.rotation.x = 0.74;
 
-      // Blended Deltoid Shoulder Caps tucked seamlessly into upper torso yoke
+      // Blended Deltoid Shoulder Caps tucked into upper torso yoke
       const shoulderGeo = new THREE.SphereGeometry(0.048, 20, 16);
       shoulderGeo.scale(0.98, 0.94, 1.04);
       const leftShoulder = new THREE.Mesh(shoulderGeo, kitMat);
@@ -1730,7 +1896,7 @@
       const rightShoulder = new THREE.Mesh(shoulderGeo, kitMat);
       rightShoulder.position.copy(ubVec(0.145, 1.072, 0.138));
 
-      // Seamless Short-Sleeve Jersey Cuffs + Tanned Upper/Forearms & Hood Gloves
+      // Short-Sleeve Jersey Cuffs + Tanned Upper/Forearms & Hood Gloves
       const elbowGeo = new THREE.SphereGeometry(0.032, 16, 12);
       const forearmGeo = new THREE.CylinderGeometry(0.033, 0.023, 0.195, 20, 6);
       const fPos = forearmGeo.attributes.position;
@@ -2102,7 +2268,12 @@
       const depth = 1.5;
       const frustumH = 2.0 * depth * Math.tan(vFovRad * 0.5);
       const frustumW = frustumH * aspect;
-      visorMesh.scale.set(frustumW, frustumH, 1);
+      const hudAspect = 2.0;
+      if (aspect >= hudAspect) {
+        visorMesh.scale.set(frustumH * hudAspect, frustumH, 1);
+      } else {
+        visorMesh.scale.set(frustumW, frustumW / hudAspect, 1);
+      }
     }
 
     function createCurvedVisorHud() {
@@ -2180,23 +2351,30 @@
       const pColor = ZONE_COLORS[state.powerZone] || '#C8F04A';
       const hrColor = ZONE_COLORS[state.hrZone] || '#FB7185';
       const pZoneName = ZONE_NAMES[state.powerZone] || 'Z3 TEMPO';
-      const gradeColor = state.gradePercent > 4.0 ? '#F43F5E' : (state.gradePercent > 0.0 ? '#FBBF24' : '#34D399');
+      const gradeColor = state.gradePercent > 4.0 ? '#FB7185' : (state.gradePercent > 0.0 ? '#FBBF24' : '#34D399');
       const gradeSign = state.gradePercent >= 0 ? '+' : '';
       const routeTot = Math.max(100, state.routeTotalMeters || 4000);
       const routeProgFrac = Math.min(1.0, Math.max(0.0, (state.distanceMeters % routeTot) / routeTot));
       const pt0 = sampleRouteAtDistance(state.distanceMeters);
       const upcomingTurn = detectUpcomingTurn(state.distanceMeters);
 
-      // 1. TOP-LEFT LANGKAHFIT STATUS PILL + ROUTE PROGRESS BAR
+      // 1. TOP-LEFT STATUS PILL + ROUTE PROGRESS BAR
       const topPillX = 40;
       const topPillY = 28;
       const topPillW = 472;
       const topPillH = 50;
       drawGlassPanel(hudCtx, topPillX, topPillY, topPillW, topPillH, 25, '#1E3328', 0.88);
 
-      // Static live status dot
+      const connMeta = state.connectionState === 'SIGNAL_LOST'
+        ? { label: 'Signal Lost', dot: '#FB7185' }
+        : state.connectionState === 'WAITING_FOR_WATCH'
+          ? { label: 'Watch Standby', dot: '#FBBF24' }
+          : state.connectionState === 'DEMO_MODE'
+            ? { label: 'Demo Ride', dot: '#34D399' }
+            : { label: 'Watch Live', dot: '#C8F04A' };
+
       hudCtx.save();
-      hudCtx.fillStyle = state.watts > 0 ? '#C8F04A' : '#34D399';
+      hudCtx.fillStyle = connMeta.dot;
       hudCtx.beginPath();
       hudCtx.arc(topPillX + 24, topPillY + 23, 5.5, 0, Math.PI * 2);
       hudCtx.fill();
@@ -2204,11 +2382,11 @@
       hudCtx.textAlign = 'left';
       hudCtx.fillStyle = '#F4F7F2';
       hudCtx.font = 'bold 15px sans-serif';
-      hudCtx.fillText('LazyFit Cyclist', topPillX + 40, topPillY + 28);
+      hudCtx.fillText(connMeta.label, topPillX + 40, topPillY + 28, 118);
 
       hudCtx.fillStyle = '#C8F04A';
       hudCtx.font = '900 15px sans-serif';
-      hudCtx.fillText(state.watts + 'W · ' + state.wattsPerKg.toFixed(1) + ' W/kg', topPillX + 168, topPillY + 28);
+      hudCtx.fillText(state.watts + 'W · ' + state.wattsPerKg.toFixed(1) + ' W/kg', topPillX + 168, topPillY + 28, 140);
 
       hudCtx.textAlign = 'right';
       hudCtx.fillStyle = '#A9BDB0';
@@ -2216,7 +2394,7 @@
       const routeLabel = state.activeRouteName.length > 16
         ? state.activeRouteName.slice(0, 15).toUpperCase() + '...'
         : state.activeRouteName.toUpperCase();
-      hudCtx.fillText(routeLabel, topPillX + topPillW - 22, topPillY + 28);
+      hudCtx.fillText(routeLabel, topPillX + topPillW - 22, topPillY + 28, 142);
 
       // Electric Lime route progress bar clipped neatly along bottom edge of pill
       hudCtx.beginPath();
@@ -2242,14 +2420,14 @@
         32,
         16,
         state.isDrafting ? '#C8F04A' : '#1E3328',
-        0.82
+        0.84
       );
       hudCtx.save();
       hudCtx.textAlign = 'left';
       hudCtx.fillStyle = state.isDrafting ? '#C8F04A' : '#A9BDB0';
       hudCtx.font = 'bold 13px sans-serif';
       const pacerText = state.isDrafting ? ('DRAFTING · ' + state.nearestBotLabel) : state.nearestBotLabel;
-      hudCtx.fillText(pacerText, topPillX + 16, pacerPillY + 21);
+      hudCtx.fillText(pacerText, topPillX + 16, pacerPillY + 21, 308);
       hudCtx.restore();
 
       // 2. TOP-RIGHT / TOP-CENTER RIBBON (Workout Ribbon when Active, or Turn + Grade Pill)
@@ -2258,13 +2436,13 @@
         const pillH = 84;
         const pillX = 524;
         const pillY = 28;
-        const isPulse = (state.workoutStepRemainingSec <= 3 || state.isWorkoutPaused) && Math.sin(now * 0.015) > 0;
-        const borderColor = isPulse ? '#F43F5E' : '#C8F04A';
+        const isFinalCountdown = !state.isWorkoutPaused && state.workoutStepRemainingSec <= 3 && state.workoutStepRemainingSec > 0;
+        const borderColor = state.isWorkoutPaused ? '#FBBF24' : (isFinalCountdown ? '#FB7185' : '#C8F04A');
 
         drawGlassPanel(hudCtx, pillX, pillY, pillW, pillH, 24, borderColor, 0.90);
 
         hudCtx.save();
-        hudCtx.fillStyle = isPulse ? '#F43F5E' : '#C8F04A';
+        hudCtx.fillStyle = borderColor;
         hudCtx.beginPath();
         hudCtx.roundRect ? hudCtx.roundRect(pillX + 26, pillY, pillW - 52, 4, 2) : hudCtx.rect(pillX + 26, pillY, pillW - 52, 4);
         hudCtx.fill();
@@ -2275,15 +2453,15 @@
         hudCtx.fillStyle = '#A9BDB0';
         hudCtx.font = 'bold 13px sans-serif';
         const biasText = state.workoutIntensityBiasPercent !== 0 ? ' (' + (state.workoutIntensityBiasPercent > 0 ? '+' : '') + state.workoutIntensityBiasPercent + '%)' : '';
-        hudCtx.fillText('STEP ' + (state.workoutStepIndex + 1) + ' OF ' + state.workoutTotalSteps + biasText, pillX + 26, pillY + 28);
+        hudCtx.fillText('STEP ' + (state.workoutStepIndex + 1) + ' OF ' + state.workoutTotalSteps + biasText, pillX + 26, pillY + 28, 220);
 
         hudCtx.fillStyle = '#F4F7F2';
         hudCtx.font = '900 20px sans-serif';
-        hudCtx.fillText(state.workoutStepName.toUpperCase(), pillX + 26, pillY + 53);
+        hudCtx.fillText(state.workoutStepName.toUpperCase(), pillX + 26, pillY + 53, 225);
 
         hudCtx.fillStyle = '#C8F04A';
         hudCtx.font = 'bold 14px sans-serif';
-        hudCtx.fillText('TARGET ' + state.workoutTargetWatts + 'W @ ' + state.workoutTargetRpm + ' RPM', pillX + 26, pillY + 73);
+        hudCtx.fillText('TARGET ' + state.workoutTargetWatts + 'W @ ' + state.workoutTargetRpm + ' RPM', pillX + 26, pillY + 73, 225);
         hudCtx.restore();
 
         const timerCx = pillX + pillW * 0.56;
@@ -2292,11 +2470,11 @@
         const remMins = Math.floor(state.workoutStepRemainingSec / 60);
         const remSecs = state.workoutStepRemainingSec % 60;
         const remStr = String(remMins).padStart(2, '0') + ':' + String(remSecs).padStart(2, '0');
-        hudCtx.fillStyle = isPulse ? '#F43F5E' : '#F4F7F2';
+        hudCtx.fillStyle = state.isWorkoutPaused ? '#FBBF24' : (isFinalCountdown ? '#FB7185' : '#F4F7F2');
         hudCtx.font = '900 40px sans-serif';
         hudCtx.fillText(remStr, timerCx, pillY + 51);
 
-        hudCtx.fillStyle = isPulse ? '#F43F5E' : '#A9BDB0';
+        hudCtx.fillStyle = state.isWorkoutPaused ? '#FBBF24' : (isFinalCountdown ? '#FB7185' : '#A9BDB0');
         hudCtx.font = 'bold 12px sans-serif';
         hudCtx.fillText(state.isWorkoutPaused ? 'PAUSED' : 'REMAINING', timerCx, pillY + 71);
         hudCtx.restore();
@@ -2305,16 +2483,16 @@
         hudCtx.textAlign = 'right';
         hudCtx.fillStyle = '#FBBF24';
         hudCtx.font = 'bold 18px sans-serif';
-        hudCtx.fillText(state.workoutEarnedStars + ' STARS', pillX + pillW - 26, pillY + 30);
+        hudCtx.fillText(state.workoutEarnedStars + ' STARS', pillX + pillW - 26, pillY + 30, 180);
 
         hudCtx.fillStyle = '#34D399';
         hudCtx.font = '900 17px sans-serif';
-        hudCtx.fillText(state.workoutCompliancePercent.toFixed(0) + '% COMPL', pillX + pillW - 26, pillY + 53);
+        hudCtx.fillText(state.workoutCompliancePercent.toFixed(0) + '% COMPL', pillX + pillW - 26, pillY + 53, 180);
 
         if (state.workoutPacingPrompt) {
           hudCtx.fillStyle = state.workoutPacingPrompt.indexOf('ON TARGET') !== -1 ? '#C8F04A' : '#FBBF24';
           hudCtx.font = 'bold 12px sans-serif';
-          hudCtx.fillText(state.workoutPacingPrompt, pillX + pillW - 26, pillY + 73);
+          hudCtx.fillText(state.workoutPacingPrompt, pillX + pillW - 26, pillY + 73, 200);
         }
         hudCtx.restore();
       } else {
@@ -2322,76 +2500,69 @@
         const turnPillH = 50;
         const turnPillX = w - 40 - turnPillW;
         const turnPillY = 28;
-        drawGlassPanel(hudCtx, turnPillX, turnPillY, turnPillW, turnPillH, 25, '#1E3328', 0.86);
+        drawGlassPanel(hudCtx, turnPillX, turnPillY, turnPillW, turnPillH, 25, '#1E3328', 0.88);
 
         hudCtx.save();
         hudCtx.textAlign = 'left';
         hudCtx.fillStyle = upcomingTurn.color;
         hudCtx.font = '900 15px sans-serif';
-        hudCtx.fillText(upcomingTurn.label, turnPillX + 20, turnPillY + 30);
+        hudCtx.fillText(upcomingTurn.label, turnPillX + 20, turnPillY + 30, 190);
 
         hudCtx.textAlign = 'right';
         hudCtx.fillStyle = gradeColor;
         hudCtx.font = '900 22px sans-serif';
-        hudCtx.fillText(gradeSign + state.gradePercent.toFixed(1) + '%', turnPillX + turnPillW - 20, turnPillY + 32);
+        hudCtx.fillText(gradeSign + state.gradePercent.toFixed(1) + '%', turnPillX + turnPillW - 20, turnPillY + 32, 90);
         hudCtx.restore();
       }
 
-      // 3. BOTTOM-LEFT LANGKAHFIT CRISP TYPOGRAPHIC SPEED, POWER & 4-COLUMN STRIP
+      // 3. BOTTOM-LEFT CRISP TYPOGRAPHIC SPEED, POWER & 4-COLUMN STRIP WITH DARK POD BACKDROP
       const overlayX = 44;
+      drawGlassPanel(hudCtx, 28, 412, 512, 212, 20, '#1E3328', 0.84);
 
       hudCtx.save();
-      // Soft borderless radial backdrop gradient contained cleanly inside fillRect (zero hard edges)
-      const softGrad = hudCtx.createRadialGradient(240, 535, 30, 240, 535, 280);
-      softGrad.addColorStop(0.0, 'rgba(11, 21, 16, 0.56)');
-      softGrad.addColorStop(0.60, 'rgba(11, 21, 16, 0.22)');
-      softGrad.addColorStop(1.0, 'rgba(11, 21, 16, 0.0)');
-      hudCtx.fillStyle = softGrad;
-      hudCtx.fillRect(0, 230, 560, 520);
-
       hudCtx.textAlign = 'left';
-      hudCtx.shadowColor = 'rgba(11, 21, 16, 0.88)';
-      hudCtx.shadowBlur = 6;
-      hudCtx.shadowOffsetY = 2;
+      hudCtx.shadowColor = 'rgba(11, 21, 16, 0.90)';
+      hudCtx.shadowBlur = 4;
+      hudCtx.shadowOffsetY = 1;
 
       // Giant Hero Speed in Electric Lime (#C8F04A)
       const speedText = state.speedKmh.toFixed(1);
       hudCtx.font = '800 84px "Plus Jakarta Sans", sans-serif';
       hudCtx.fillStyle = '#C8F04A';
-      hudCtx.fillText(speedText, overlayX, 514);
+      hudCtx.fillText(speedText, overlayX, 510);
       const speedW = hudCtx.measureText(speedText).width;
 
       hudCtx.font = '700 21px "Plus Jakarta Sans", sans-serif';
       hudCtx.fillStyle = '#F4F7F2';
-      hudCtx.fillText('km/h', overlayX + speedW + 8, 512);
+      hudCtx.fillText('km/h', overlayX + speedW + 8, 508);
 
-      // Adjacent Compact Power Readout (clear of cyclist rear wheel)
+      // Adjacent Compact Power Readout
       const powerX = overlayX + speedW + 78;
       const wattsText = String(state.watts);
       hudCtx.font = '800 48px "Plus Jakarta Sans", sans-serif';
       hudCtx.fillStyle = '#F4F7F2';
-      hudCtx.fillText(wattsText, powerX, 496);
+      hudCtx.fillText(wattsText, powerX, 492);
       const wattsW = hudCtx.measureText(wattsText).width;
 
       hudCtx.font = '700 18px "Plus Jakarta Sans", sans-serif';
       hudCtx.fillStyle = '#C8F04A';
-      hudCtx.fillText('W', powerX + wattsW + 6, 494);
+      hudCtx.fillText('W', powerX + wattsW + 6, 490);
 
       hudCtx.font = '800 13px "Plus Jakarta Sans", sans-serif';
       const zoneLine = pZoneName + ' · ' + state.wattsPerKg.toFixed(1) + ' W/kg';
       hudCtx.fillStyle = pColor;
-      hudCtx.fillText(zoneLine, powerX, 518);
+      hudCtx.fillText(zoneLine, powerX, 514, 196);
 
       // Clean thin horizontal rule above 4-column metric strip
       hudCtx.shadowBlur = 0;
-      hudCtx.strokeStyle = 'rgba(244, 247, 242, 0.42)';
+      hudCtx.strokeStyle = 'rgba(169, 189, 176, 0.35)';
       hudCtx.lineWidth = 1.25;
       hudCtx.beginPath();
-      hudCtx.moveTo(overlayX, 540);
-      hudCtx.lineTo(overlayX + 468, 540);
+      hudCtx.moveTo(overlayX, 536);
+      hudCtx.lineTo(overlayX + 468, 536);
       hudCtx.stroke();
 
-      // 4-Column Tabular Metric Row (crisp un-stroked labels & values)
+      // 4-Column Tabular Metric Row
       const mins = Math.floor(state.elapsedSeconds / 60);
       const secs = state.elapsedSeconds % 60;
       const timeStr = String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
@@ -2403,17 +2574,15 @@
         { label: 'HEART RATE', value: hrDisplay, color: hrColor }
       ];
 
-      hudCtx.shadowColor = 'rgba(11, 21, 16, 0.90)';
-      hudCtx.shadowBlur = 5;
       for (let m = 0; m < metricCols.length; m++) {
         const colX = overlayX + m * 118;
         hudCtx.font = '700 11px "Plus Jakarta Sans", sans-serif';
-        hudCtx.fillStyle = '#D7E5DA';
-        hudCtx.fillText(metricCols[m].label, colX, 566);
+        hudCtx.fillStyle = '#A9BDB0';
+        hudCtx.fillText(metricCols[m].label, colX, 562, 110);
 
         hudCtx.font = '800 21px "Plus Jakarta Sans", sans-serif';
         hudCtx.fillStyle = metricCols[m].color;
-        hudCtx.fillText(metricCols[m].value, colX, 596);
+        hudCtx.fillText(metricCols[m].value, colX, 594, 112);
       }
       hudCtx.restore();
 
@@ -2489,26 +2658,26 @@
       hudCtx.lineWidth = 3.5;
       hudCtx.stroke();
 
-      // Completed Electric Lime route trace up to current rider position
-      let closestIdx = 0;
-      let minSq = Infinity;
+      // Distance-based completed Electric Lime route trace up to current rider position
+      const wrappedRideDist = (state.distanceMeters % routeTot + routeTot) % routeTot;
+      const riderCoord = sampleCoordAtDistance(wrappedRideDist);
+      const riderPt = mapProject(riderCoord.lat, riderCoord.lon);
+      hudCtx.beginPath();
+      let startedTrace = false;
       for (let i = 0; i < wps.length; i++) {
-        const dLat = (Number(wps[i][0]) || 0) - state.lat;
-        const dLon = (Number(wps[i][1]) || 0) - state.lon;
-        const sq = dLat * dLat + dLon * dLon;
-        if (sq < minSq) {
-          minSq = sq;
-          closestIdx = i;
+        const wpDist = Number(wps[i][3]) || 0;
+        if (wpDist > wrappedRideDist) break;
+        const p = mapProject(Number(wps[i][0]) || 0, Number(wps[i][1]) || 0);
+        if (!startedTrace) {
+          hudCtx.moveTo(p.x, p.y);
+          startedTrace = true;
+        } else {
+          hudCtx.lineTo(p.x, p.y);
         }
       }
-      const riderPt = mapProject(state.lat, state.lon);
-      hudCtx.beginPath();
-      for (let i = 0; i <= closestIdx; i++) {
-        const p = mapProject(Number(wps[i][0]) || 0, Number(wps[i][1]) || 0);
-        if (i === 0) hudCtx.moveTo(p.x, p.y);
-        else hudCtx.lineTo(p.x, p.y);
+      if (startedTrace) {
+        hudCtx.lineTo(riderPt.x, riderPt.y);
       }
-      hudCtx.lineTo(riderPt.x, riderPt.y);
       hudCtx.strokeStyle = '#C8F04A';
       hudCtx.lineWidth = 4;
       hudCtx.stroke();
@@ -2600,9 +2769,20 @@
         stoneTexture.offset.x = (localDist * 0.2) % 1;
       }
 
+      const projCache = new Map();
+      function getProjCached(relD) {
+        const key = Math.round(relD * 100);
+        let p = projCache.get(key);
+        if (!p) {
+          p = projectRoadOffsetAhead(localDist, relD, pt0);
+          projCache.set(key, p);
+        }
+        return p;
+      }
+
       // Keep sky dome mountain horizon aligned with climbing/descending road horizon
       if (skyDome) {
-        const endProj = projectRoadOffsetAhead(localDist, 220, pt0);
+        const endProj = getProjCached(220);
         skyDome.position.set(0, endProj.slopeY * 0.45, -100);
       }
 
@@ -2616,7 +2796,7 @@
           const bY = base[i * 3 + 1];
           const bZ = base[i * 3 + 2];
           const relD = -bZ; // Signed distance ahead (+ ahead, - behind)
-          const proj = projectRoadOffsetAhead(localDist, relD, pt0);
+          const proj = getProjCached(relD);
           let hillOffset = 0;
           if (withHillSlope) {
             const distPastShoulder = Math.max(0, bX - 4.2);
@@ -2644,7 +2824,7 @@
         for (let i = 0; i < treesGroup.children.length; i++) {
           const tree = treesGroup.children[i];
           const d = ((tree.userData.baseDist - (localDist % 240)) + 240) % 240 - 10;
-          const proj = projectRoadOffsetAhead(localDist, d, pt0);
+          const proj = getProjCached(d);
           const lateral = tree.userData.side * tree.userData.lateral;
           const distPastShoulder = Math.max(0, lateral - 4.2);
           const hillY = distPastShoulder * 0.18 + Math.sin(lateral * 0.09 + (localDist + d) * 0.035) * 0.55 - 0.12;
@@ -2657,7 +2837,7 @@
         for (let i = 0; i < guardrailPostsGroup.children.length; i++) {
           const pair = guardrailPostsGroup.children[i];
           const d = ((pair.userData.baseDist - (localDist % 240)) + 240) % 240 - 10;
-          const proj = projectRoadOffsetAhead(localDist, d, pt0);
+          const proj = getProjCached(d);
           pair.position.set(proj.curveX, proj.slopeY, -d);
         }
       }
@@ -2668,7 +2848,7 @@
         const d = nextMilestone - localDist;
         if (d > 0 && d < 230) {
           archMesh.visible = true;
-          const proj = projectRoadOffsetAhead(localDist, d, pt0);
+          const proj = getProjCached(d);
           archMesh.position.set(proj.curveX, proj.slopeY, -d);
           if (archMesh.userData.currentKm !== nextMilestone) {
             archMesh.userData.currentKm = nextMilestone;
@@ -2688,16 +2868,56 @@
           const bData = bots[b];
           let relDist = bData.dist - riderLoop;
           if (relDist < -20) relDist += routeTot;
-          if (relDist < 220) {
+          if (relDist > routeTot - 20) relDist -= routeTot;
+          if (relDist >= -20 && relDist < 220) {
             botMesh.visible = true;
-            const relD = Math.max(0, relDist);
-            const proj = projectRoadOffsetAhead(localDist, relD, pt0);
+            const proj = getProjCached(relDist);
             botMesh.position.set(proj.curveX + bData.laneOffset * 2.0, proj.slopeY, -relDist);
           } else {
             botMesh.visible = false;
           }
         }
       }
+    }
+
+    function renderFallback2dCockpit() {
+      const w = fallback2dCanvas.width || 800;
+      const h = fallback2dCanvas.height || 450;
+      fallbackCtx.fillStyle = '#0B1510';
+      fallbackCtx.fillRect(0, 0, w, h);
+
+      fallbackCtx.fillStyle = '#13221A';
+      fallbackCtx.fillRect(24, 24, w - 48, h - 48);
+      fallbackCtx.strokeStyle = '#1E3328';
+      fallbackCtx.lineWidth = 2;
+      fallbackCtx.strokeRect(24, 24, w - 48, h - 48);
+
+      fallbackCtx.fillStyle = '#A9BDB0';
+      fallbackCtx.font = 'bold 14px sans-serif';
+      fallbackCtx.textAlign = 'left';
+      fallbackCtx.fillText('2D COCKPIT FALLBACK  ·  ' + state.activeRouteName, 44, 60, w - 88);
+
+      fallbackCtx.fillStyle = '#C8F04A';
+      fallbackCtx.font = '900 72px sans-serif';
+      fallbackCtx.fillText(state.speedKmh.toFixed(1) + ' km/h', 44, 150, w - 88);
+
+      fallbackCtx.fillStyle = '#F4F7F2';
+      fallbackCtx.font = 'bold 34px sans-serif';
+      fallbackCtx.fillText(
+        state.watts + ' W  |  ' + state.rpm + ' RPM  |  ' + (state.bpm > 0 ? state.bpm + ' BPM' : '-- BPM'),
+        44,
+        215,
+        w - 88
+      );
+
+      fallbackCtx.fillStyle = '#A9BDB0';
+      fallbackCtx.font = '600 18px sans-serif';
+      fallbackCtx.fillText(
+        'Distance: ' + (state.distanceMeters / 1000).toFixed(2) + ' km   Grade: ' + state.gradePercent.toFixed(1) + '%',
+        44,
+        260,
+        w - 88
+      );
     }
 
     // ==========================================
@@ -2724,14 +2944,21 @@
           bots[i].dist = (bots[i].dist + bots[i].speedMs * dt) % routeTot;
         }
 
-        // If in MAP Mode, render the full 2D Tactical OpenStreetMap View
-        if (state.cameraMode === 'MAP') {
+        if (state.cameraMode !== 'MAP') {
+          if (isThreeSupported) {
+            threeCanvas.style.display = 'block';
+            fallback2dCanvas.style.display = 'none';
+          } else {
+            threeCanvas.style.display = 'none';
+            fallback2dCanvas.style.display = 'block';
+            renderFallback2dCockpit();
+          }
+        } else {
           threeCanvas.style.display = 'none';
-          fallback2dCanvas.style.display = 'block';
-          renderGpsMap(fallbackCtx, 0, 0, fallback2dCanvas.width, fallback2dCanvas.height, mapZoom);
-        } else if (isThreeSupported) {
-          threeCanvas.style.display = 'block';
           fallback2dCanvas.style.display = 'none';
+        }
+
+        if (isThreeSupported && state.cameraMode !== 'MAP') {
 
           const localDist = state.distanceMeters;
           const turnInfo = detectUpcomingTurn(localDist);
@@ -2820,9 +3047,14 @@
           renderer.render(scene, camera);
         }
 
-        // Interactive map if modal is open or in MAP camera mode
+        // Interactive map if modal is open or in MAP camera mode (rendered once and throttled when idle)
         if (state.isMapModalOpen || state.cameraMode === 'MAP') {
-          renderGpsMap(fullMapCtx, 0, 0, fullMapCanvas.width, fullMapCanvas.height, mapZoom);
+          const minIntervalMs = isDraggingMap ? 16 : (state.speedKmh > 0.2 ? 120 : 400);
+          if (mapNeedsRedraw || (now - lastMapRenderTime >= minIntervalMs)) {
+            renderGpsMap(fullMapCtx, 0, 0, fullMapCanvas.width, fullMapCanvas.height, mapZoom);
+            mapNeedsRedraw = false;
+            lastMapRenderTime = now;
+          }
         }
       } catch (err) {
         console.error('Render error:', err);
@@ -2846,9 +3078,10 @@
       }
 
       if (state.isMapModalOpen || state.cameraMode === 'MAP') {
-        const leftOffset = state.isMapModalOpen ? 340 : 28;
+        const leftOffset = state.isMapModalOpen ? 324 : 28;
         fullMapCanvas.width = Math.max(240, fullMapContainer.clientWidth || (w - leftOffset));
-        fullMapCanvas.height = Math.max(160, fullMapContainer.clientHeight || (h - 200));
+        fullMapCanvas.height = Math.max(160, fullMapContainer.clientHeight || (h - 90));
+        markMapDirty();
       }
     }
 

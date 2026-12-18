@@ -1,11 +1,21 @@
 package com.fitness.zwiftbike
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Bundle
+import android.os.Looper
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,7 +24,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -98,17 +115,26 @@ data class RideUiState(
     val latestReleaseName: String = "",
     val latestPhoneApkUrl: String? = null,
     val latestWatchApkUrl: String? = null,
+    val latestPhoneApkSha256: String? = null,
+    val latestWatchApkSha256: String? = null,
     val updateDownloadProgress: Int = 0,
     val updateStatusMessage: String = "Tap Check GitHub to inspect richiesamlie/LazyFitBike releases.",
+    val isCheckingUpdates: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val isUploadingStrava: Boolean = false,
     val statusBannerMessage: String = "",
+    val isStatusError: Boolean = false,
     val aiCoachDebrief: String = "",
     val spectatorEndpointUrl: String = "",
+    val spectatorAuthToken: String = "",
     val spectatorConnectionStatus: String = "",
     val isSpectatorConnected: Boolean? = null,
     val googleMapsApiKey: String = "",
     val mapCenterTriggerId: Long = 0L,
     val mapCenterLat: Double = 0.0,
-    val mapCenterLon: Double = 0.0
+    val mapCenterLon: Double = 0.0,
+    val mapRouteFailedTriggerId: Long = 0L,
+    val mapRouteFailedMessage: String = ""
 ) {
     val hasOpenFeatureModal: Boolean
         get() = isMapModalOpen ||
@@ -152,7 +178,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     private var rampFailureSecondsCount = 0
 
     private val recordedPoints = Collections.synchronizedList(ArrayList<RecordedTrackPoint>())
-    private var lastRecordedElapsedSec: Int = -1
+    private var lastRecordedElapsedSec: Int = 0
     private var wattsSum: Long = 0L
     private var bpmSum: Long = 0L
     private var rpmSum: Long = 0L
@@ -174,7 +200,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<RideUiState> = _uiState.asStateFlow()
 
     @Volatile
-    private var lastWatchPacketTimeMs: Long = 0L
+    private var lastWatchPacketElapsedMs: Long = 0L
 
     @Volatile
     private var watchRpm: Float = 0f
@@ -184,8 +210,13 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
     private var elapsedAccumulatorSec: Float = 0f
     private var workoutAccumulatorSec: Float = 0f
-    private var lastWorkoutTickSec: Int = -1
+    private var lastWorkoutTickSec: Int = 0
     private var lastIdleSpectatorHeartbeatMs: Long = 0L
+
+    private var customRouteJob: Job? = null
+    private var locationTimeoutJob: Job? = null
+    private var activeLocationManager: LocationManager? = null
+    private var activeLocationListener: LocationListener? = null
 
     private val bots = listOf(
         PacerBot("Bot A", 1.8f, 7.2f, 40f),
@@ -198,7 +229,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     private val receiver = TelemetryReceiver(
         context = application,
         onPacket = { packet ->
-            lastWatchPacketTimeMs = System.currentTimeMillis()
+            lastWatchPacketElapsedMs = SystemClock.elapsedRealtime()
             watchRpm = packet.rpm
             watchBpm = packet.bpm
             _uiState.update { current ->
@@ -215,7 +246,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         onControl = { command ->
             when {
                 command.startsWith("MODE_SYNC:") -> {
-                    val mode = command.removePrefix("MODE_SYNC:").trim().uppercase()
+                    val mode = command.removePrefix("MODE_SYNC:").trim().uppercase(Locale.US)
                     if (mode == "ANKLE" || mode == "WRIST") {
                         _uiState.update { it.copy(sensorMode = mode) }
                     }
@@ -223,7 +254,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 command == "WATCH_STOPPED" -> {
                     watchRpm = 0f
                     watchBpm = 0
-                    lastWatchPacketTimeMs = 0L
+                    lastWatchPacketElapsedMs = 0L
                     _uiState.update { current ->
                         if (current.connectionState != ConnectionState.DEMO_MODE) {
                             current.copy(
@@ -250,9 +281,14 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadSavedProfile(app: Application) {
-        val prefs = app.getSharedPreferences("lazyfitbike_rider_profile", Context.MODE_PRIVATE).let {
-            if (!it.contains("riderWeightKg")) app.getSharedPreferences("velopulse_rider_profile", Context.MODE_PRIVATE) else it
+        val primaryPrefs = app.getSharedPreferences("lazyfitbike_rider_profile", Context.MODE_PRIVATE)
+        val prefs = if (primaryPrefs.all.isEmpty()) {
+            app.getSharedPreferences("velopulse_rider_profile", Context.MODE_PRIVATE)
+        } else {
+            primaryPrefs
         }
+        val secretPrefs = app.getSharedPreferences("lazyfitbike_secrets", Context.MODE_PRIVATE)
+
         val weight = prefs.getFloat("riderWeightKg", 70f).coerceIn(35f, 180f)
         val bikeWeight = prefs.getFloat("bikeWeightKg", 9f).coerceIn(5f, 25f)
         val ftp = prefs.getInt("ftpWatts", 220).coerceIn(60, 550)
@@ -262,12 +298,20 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         val rawSpecUrl = prefs.getString("spectatorEndpointUrl", "") ?: ""
         val specUrl = TelemetryBroadcaster.normalizeEndpointUrl(rawSpecUrl)
         if (rawSpecUrl.isNotBlank() && specUrl.isNotBlank() && specUrl != rawSpecUrl) {
-            prefs.edit().putString("spectatorEndpointUrl", specUrl).apply()
+            primaryPrefs.edit().putString("spectatorEndpointUrl", specUrl).apply()
         }
-        val savedGmpKey = prefs.getString("googleMapsApiKey", "") ?: ""
+
+        // Migrate legacy API key from unexcluded profile prefs into backup-excluded secrets prefs
+        val legacyGmpKey = primaryPrefs.getString("googleMapsApiKey", "") ?: ""
+        if (legacyGmpKey.isNotBlank() && secretPrefs.getString("googleMapsApiKey", "").isNullOrBlank()) {
+            secretPrefs.edit().putString("googleMapsApiKey", legacyGmpKey).apply()
+            primaryPrefs.edit().remove("googleMapsApiKey").apply()
+        }
+        val savedGmpKey = secretPrefs.getString("googleMapsApiKey", "") ?: ""
         if (savedGmpKey.isNotBlank()) {
             GpsRouteEngine.googleMapsApiKey = savedGmpKey
         }
+        val savedSpecToken = secretPrefs.getString("spectatorAuthToken", "") ?: ""
 
         physics.updateProfile(
             riderWeightKg = weight,
@@ -276,17 +320,20 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             restingHr = restHr.toFloat(),
             maxHr = maxHrVal.toFloat()
         )
-        _uiState.value = _uiState.value.copy(
-            riderWeightKg = weight,
-            bikeWeightKg = bikeWeight,
-            ftpWatts = ftp,
-            restingHr = restHr,
-            maxHr = maxHrVal,
-            riderAge = age,
-            spectatorEndpointUrl = specUrl,
-            spectatorConnectionStatus = if (specUrl.isNotBlank()) "Ready ($specUrl)" else "",
-            googleMapsApiKey = savedGmpKey
-        )
+        _uiState.update {
+            it.copy(
+                riderWeightKg = weight,
+                bikeWeightKg = bikeWeight,
+                ftpWatts = ftp,
+                restingHr = restHr,
+                maxHr = maxHrVal,
+                riderAge = age,
+                spectatorEndpointUrl = specUrl,
+                spectatorAuthToken = savedSpecToken,
+                spectatorConnectionStatus = if (specUrl.isNotBlank()) "Ready ($specUrl)" else "",
+                googleMapsApiKey = savedGmpKey
+            )
+        }
     }
 
     init {
@@ -295,16 +342,25 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         startPhysicsLoop()
     }
 
+    fun reportStatusError(message: String) {
+        _uiState.update { it.copy(statusBannerMessage = message, isStatusError = true) }
+    }
+
     private fun startPhysicsLoop() {
         viewModelScope.launch {
-            val dt = 0.05f
+            var lastLoopNs = SystemClock.elapsedRealtimeNanos()
             while (isActive) {
-                val nowMs = System.currentTimeMillis()
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val dt = ((nowNs - lastLoopNs) / 1_000_000_000f).coerceIn(0.005f, 0.25f)
+                lastLoopNs = nowNs
+
+                val nowElapsedMs = SystemClock.elapsedRealtime()
+                val nowWallMs = System.currentTimeMillis()
                 val current = _uiState.value
 
                 val nextConnState = when (current.connectionState) {
                     ConnectionState.LIVE_WATCH -> {
-                        if (nowMs - lastWatchPacketTimeMs > 3000L) {
+                        if (nowElapsedMs - lastWatchPacketElapsedMs > 3000L) {
                             ConnectionState.SIGNAL_LOST
                         } else {
                             ConnectionState.LIVE_WATCH
@@ -326,11 +382,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     ConnectionState.LIVE_WATCH -> {
                         inputRpm = watchRpm
-                        inputBpm = when {
-                            watchBpm > 0 -> watchBpm
-                            watchRpm > 5f -> (92f + watchRpm * 0.55f).roundToInt()
-                            else -> 0
-                        }
+                        inputBpm = watchBpm.coerceAtLeast(0)
                     }
                     ConnectionState.WAITING_FOR_WATCH,
                     ConnectionState.SIGNAL_LOST -> {
@@ -375,25 +427,27 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 val gpsAfterStep = GpsRouteEngine.interpolateAtDistance(activeRoute, stepResult.distanceMeters)
 
                 var didTickWholeSec = false
-                val wInt = stepResult.watts.roundToInt()
-                val rInt = stepResult.effectiveRpm.roundToInt()
+                val wInt = if (stepResult.watts.isFinite()) stepResult.watts.roundToInt() else 0
+                val rInt = if (stepResult.effectiveRpm.isFinite()) stepResult.effectiveRpm.roundToInt() else 0
                 if (stepResult.speedKmh > 0.1f || stepResult.watts > 0.5f) {
                     elapsedAccumulatorSec += dt
                     val wholeSec = elapsedAccumulatorSec.toInt()
                     if (wholeSec > lastRecordedElapsedSec) {
                         lastRecordedElapsedSec = wholeSec
                         didTickWholeSec = true
-                        recordedPoints.add(
-                            RecordedTrackPoint(
-                                lat = gpsAfterStep.lat,
-                                lon = gpsAfterStep.lon,
-                                eleMeters = gpsAfterStep.ele,
-                                timestampEpochMs = nowMs,
-                                watts = wInt,
-                                rpm = rInt,
-                                bpm = inputBpm
+                        synchronized(recordedPoints) {
+                            recordedPoints.add(
+                                RecordedTrackPoint(
+                                    lat = gpsAfterStep.lat,
+                                    lon = gpsAfterStep.lon,
+                                    eleMeters = gpsAfterStep.ele,
+                                    timestampEpochMs = nowWallMs,
+                                    watts = wInt,
+                                    rpm = rInt,
+                                    bpm = inputBpm
+                                )
                             )
-                        )
+                        }
                         wattsSum += wInt
                         bpmSum += inputBpm
                         rpmSum += rInt
@@ -401,7 +455,9 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val activeWp = _workoutProgress.value
-                if (activeWp != null && !activeWp.isPaused && !activeWp.isCompleted) {
+                val canAdvanceWorkout = nextConnState == ConnectionState.LIVE_WATCH ||
+                    nextConnState == ConnectionState.DEMO_MODE
+                if (activeWp != null && !activeWp.isPaused && !activeWp.isCompleted && canAdvanceWorkout) {
                     workoutAccumulatorSec += dt
                     val workoutSec = workoutAccumulatorSec.toInt()
                     if (workoutSec > lastWorkoutTickSec) {
@@ -411,10 +467,16 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                val count = recordedPoints.size
-                val avgW = if (count > 0) (wattsSum / count).toInt() else 0
-                val avgB = if (count > 0) (bpmSum / count).toInt() else 0
-                val avgR = if (count > 0) (rpmSum / count).toInt() else 0
+                val count: Int
+                val avgW: Int
+                val avgB: Int
+                val avgR: Int
+                synchronized(recordedPoints) {
+                    count = recordedPoints.size
+                    avgW = if (count > 0) (wattsSum / count).toInt() else 0
+                    avgB = if (count > 0) (bpmSum / count).toInt() else 0
+                    avgR = if (count > 0) (rpmSum / count).toInt() else 0
+                }
 
                 val signPrefix = if (closestDelta >= 0f) "+" else ""
                 val botLabel = buildString {
@@ -423,8 +485,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                     if (draftingNow) append(" [DRAFT]")
                 }
 
-                val wRounded = stepResult.watts.roundToInt()
-                val pZone = CyclingPhysics.computePowerZone(wRounded, physics.ftpWatts)
+                val pZone = CyclingPhysics.computePowerZone(wInt, physics.ftpWatts)
                 val hZone = CyclingPhysics.computeHrZone(inputBpm, physics.maxHr)
 
                 val wp = _workoutProgress.value
@@ -444,17 +505,21 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Live Spectator Telemetry Broadcasting (1 Hz while moving, 5s keep-alive while idle)
                 val spectatorUrl = _uiState.value.spectatorEndpointUrl
-                if (spectatorUrl.isNotBlank() && (didTickWholeSec || nowMs - lastIdleSpectatorHeartbeatMs >= 5000L)) {
-                    lastIdleSpectatorHeartbeatMs = nowMs
+                val spectatorToken = _uiState.value.spectatorAuthToken
+                if (spectatorUrl.isNotBlank() && (didTickWholeSec || nowElapsedMs - lastIdleSpectatorHeartbeatMs >= 5000L)) {
+                    lastIdleSpectatorHeartbeatMs = nowElapsedMs
+                    val npWatts = synchronized(workoutWattsHistory) {
+                        if (workoutWattsHistory.isNotEmpty()) WorkoutEngine.computeNormalizedPower(ArrayList(workoutWattsHistory)) else wInt
+                    }
                     val packet = buildSpectatorPacket(
-                        nowMs = nowMs,
-                        powerWatts = wRounded,
+                        nowMs = nowWallMs,
+                        powerWatts = wInt,
                         heartRateBpm = inputBpm,
-                        cadenceRpm = stepResult.effectiveRpm.roundToInt(),
+                        cadenceRpm = rInt,
                         speedKmh = stepResult.speedKmh,
                         distanceKm = stepResult.distanceMeters / 1000f,
                         slopeGradePercent = stepResult.slopeGradePercent,
-                        normalizedPowerWatts = if (workoutWattsHistory.isNotEmpty()) WorkoutEngine.computeNormalizedPower(workoutWattsHistory) else wRounded,
+                        normalizedPowerWatts = npWatts,
                         powerZone = pZone,
                         hrZone = hZone,
                         caloriesKcal = stepResult.caloriesKcal.roundToInt(),
@@ -468,7 +533,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                         workoutTargetWatts = wTargetWatts,
                         workoutRemainingSec = wRemaining
                     )
-                    dispatchSpectatorPacket(spectatorUrl, packet, bypassThrottle = false)
+                    dispatchSpectatorPacket(spectatorUrl, spectatorToken, packet, bypassThrottle = false)
                 }
 
                 _uiState.update { latest ->
@@ -479,9 +544,9 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     latest.copy(
                         connectionState = resolvedConn,
-                        watts = wRounded,
+                        watts = wInt,
                         wattsPerKg = stepResult.wattsPerKg,
-                        rpm = stepResult.effectiveRpm.roundToInt(),
+                        rpm = rInt,
                         bpm = inputBpm,
                         powerZone = pZone,
                         hrZone = hZone,
@@ -533,36 +598,63 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         if (parsed != null) {
             applyNewRoute(parsed, "Imported GPX route: ${parsed.name} (${parsed.waypoints.size} pts)")
         } else {
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Could not parse GPX file: ensure it contains <trkpt lat lon> tags."
-            )
+            _uiState.update {
+                it.copy(
+                    statusBannerMessage = "Could not parse GPX file: ensure it contains valid <trkpt lat lon> tags.",
+                    isStatusError = true
+                )
+            }
         }
     }
 
     fun requestCustomOsrmRoute(startLat: Double, startLon: Double, endLat: Double, endLon: Double) {
+        if (!startLat.isFinite() || !startLon.isFinite() || !endLat.isFinite() || !endLon.isFinite() ||
+            startLat !in -85.0511..85.0511 || endLat !in -85.0511..85.0511 ||
+            startLon !in -180.0..180.0 || endLon !in -180.0..180.0
+        ) {
+            val errMsg = "Invalid map coordinates selected."
+            _uiState.update {
+                it.copy(
+                    statusBannerMessage = errMsg,
+                    isStatusError = true,
+                    mapRouteFailedTriggerId = it.mapRouteFailedTriggerId + 1L,
+                    mapRouteFailedMessage = errMsg
+                )
+            }
+            return
+        }
+
         val hasGmp = !GpsRouteEngine.googleMapsApiKey.isNullOrBlank()
-        _uiState.value = _uiState.value.copy(
-            statusBannerMessage = if (hasGmp) "Computing cycling route & elevation via Google Maps..." else "Fetching online road route from OSRM..."
-        )
-        viewModelScope.launch {
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = if (hasGmp) {
+                    "Computing cycling route & elevation via Google Maps..."
+                } else {
+                    "Fetching online road route from OSRM..."
+                },
+                isStatusError = false
+            )
+        }
+
+        customRouteJob?.cancel()
+        customRouteJob = viewModelScope.launch {
             val route = GpsRouteEngine.fetchBestRoute(startLat, startLon, endLat, endLon)
             if (route != null) {
+                val distKmStr = String.format(Locale.US, "%.1f", route.totalDistanceMeters / 1000f)
                 applyNewRoute(
                     route,
-                    "Loaded ${route.region} route (${String.format("%.1f", route.totalDistanceMeters / 1000f)} km, +${route.totalElevationGainMeters.roundToInt()}m elevation)"
+                    "Loaded ${route.region} route ($distKmStr km, +${route.totalElevationGainMeters.roundToInt()}m elevation)"
                 )
             } else {
-                val direct = GpsRouteEngine.buildRouteFromRawPoints(
-                    id = "custom_direct_${System.currentTimeMillis()}",
-                    name = "Custom Pin Route",
-                    region = "Map Selection",
-                    rawPoints = listOf(
-                        Triple(startLat, startLon, 110.0),
-                        Triple((startLat + endLat) * 0.5 + 0.002, (startLon + endLon) * 0.5, 145.0),
-                        Triple(endLat, endLon, 125.0)
+                val errMsg = "Route request failed or timed out. Check connection and tap Retry Route."
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = errMsg,
+                        isStatusError = true,
+                        mapRouteFailedTriggerId = it.mapRouteFailedTriggerId + 1L,
+                        mapRouteFailedMessage = errMsg
                     )
-                )
-                applyNewRoute(direct, "Created custom map route (${String.format("%.1f", direct.totalDistanceMeters / 1000f)} km)")
+                }
             }
         }
     }
@@ -570,12 +662,15 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     private fun applyNewRoute(route: GpsRoute, statusMsg: String) {
         activeRoute = route
         physics.reset()
-        recordedPoints.clear()
-        lastRecordedElapsedSec = -1
+        synchronized(recordedPoints) {
+            recordedPoints.clear()
+        }
+        lastRecordedElapsedSec = 0
         elapsedAccumulatorSec = 0f
         wattsSum = 0L
         bpmSum = 0L
         rpmSum = 0L
+        _workoutSummary.value = null
         val firstWp = route.waypoints.first()
         _uiState.update {
             it.copy(
@@ -589,96 +684,111 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 currentLon = firstWp.lon,
                 currentEleMeters = firstWp.ele,
                 recordedTrackPointsCount = 0,
-                statusBannerMessage = statusMsg
+                statusBannerMessage = statusMsg,
+                isStatusError = false
             )
         }
     }
 
     fun setMapModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isMapModalOpen = open,
-            isStravaModalOpen = false,
-            isUpdateModalOpen = false,
-            isProfileModalOpen = false,
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isMapModalOpen = open,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
     }
 
     fun setStravaModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isStravaModalOpen = open,
-            isMapModalOpen = false,
-            isUpdateModalOpen = false,
-            isProfileModalOpen = false,
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isStravaModalOpen = open,
+                isMapModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
     }
 
     fun setUpdateModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isUpdateModalOpen = open,
-            isMapModalOpen = false,
-            isStravaModalOpen = false,
-            isProfileModalOpen = false,
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isUpdateModalOpen = open,
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
         if (open && _uiState.value.latestReleaseTag == "Unchecked") {
             checkGithubUpdates()
         }
     }
 
     fun setProfileModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isProfileModalOpen = open,
-            isMapModalOpen = false,
-            isStravaModalOpen = false,
-            isUpdateModalOpen = false,
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isProfileModalOpen = open,
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
     }
 
     fun setWorkoutModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isWorkoutModalOpen = open,
-            isMapModalOpen = false,
-            isStravaModalOpen = false,
-            isUpdateModalOpen = false,
-            isProfileModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isWorkoutModalOpen = open,
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
     }
 
     fun setWorkoutSummaryModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isWorkoutSummaryModalOpen = open,
-            isWorkoutModalOpen = false,
-            isMapModalOpen = false,
-            isStravaModalOpen = false,
-            isUpdateModalOpen = false,
-            isProfileModalOpen = false,
-            isExitConfirmModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isWorkoutSummaryModalOpen = open,
+                isWorkoutModalOpen = false,
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isExitConfirmModalOpen = false
+            )
+        }
     }
 
     fun setExitConfirmModalOpen(open: Boolean) {
-        _uiState.value = _uiState.value.copy(
-            isExitConfirmModalOpen = open,
-            isMapModalOpen = false,
-            isStravaModalOpen = false,
-            isUpdateModalOpen = false,
-            isProfileModalOpen = false,
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false
-        )
+        _uiState.update {
+            it.copy(
+                isExitConfirmModalOpen = open,
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false
+            )
+        }
     }
 
     fun handleBackPress() {
@@ -693,8 +803,8 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         maxHr: Int,
         riderAge: Int
     ) {
-        val safeWeight = riderWeightKg.coerceIn(35f, 180f)
-        val safeBike = bikeWeightKg.coerceIn(5f, 25f)
+        val safeWeight = if (riderWeightKg.isFinite()) riderWeightKg.coerceIn(35f, 180f) else 70f
+        val safeBike = if (bikeWeightKg.isFinite()) bikeWeightKg.coerceIn(5f, 25f) else 9f
         val safeFtp = ftpWatts.coerceIn(60, 550)
         val safeRestHr = restingHr.coerceIn(35, 100)
         val safeMaxHr = maxHr.coerceIn(130, 230).coerceAtLeast(safeRestHr + 30)
@@ -719,312 +829,389 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             .putInt("riderAge", safeAge)
             .apply()
 
-        _uiState.value = _uiState.value.copy(
-            riderWeightKg = safeWeight,
-            bikeWeightKg = safeBike,
-            ftpWatts = safeFtp,
-            restingHr = safeRestHr,
-            maxHr = safeMaxHr,
-            riderAge = safeAge,
-            statusBannerMessage = "Saved Rider Profile: ${safeWeight.toInt()}kg, FTP ${safeFtp}W, Max HR $safeMaxHr BPM"
-        )
+        val weightStr = String.format(Locale.US, "%.1f", safeWeight).removeSuffix(".0")
+        _uiState.update {
+            it.copy(
+                riderWeightKg = safeWeight,
+                bikeWeightKg = safeBike,
+                ftpWatts = safeFtp,
+                restingHr = safeRestHr,
+                maxHr = safeMaxHr,
+                riderAge = safeAge,
+                statusBannerMessage = "Saved Rider Profile: ${weightStr}kg, FTP ${safeFtp}W, Max HR $safeMaxHr BPM",
+                isStatusError = false
+            )
+        }
 
         // Sync Max HR to watch so watch Z1-Z5 colors match the rider's custom threshold
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val nodeClient = Wearable.getNodeClient(getApplication<Application>())
-                val messageClient = Wearable.getMessageClient(getApplication<Application>())
-                val nodes = nodeClient.connectedNodes.await()
-                val payload = "SET_MAX_HR:$safeMaxHr".toByteArray(Charsets.UTF_8)
-                for (node in nodes) {
-                    messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
-                    messageClient.sendMessage(node.id, "/velopulse/control", payload).await()
-                }
-            }
-        }
+        sendControlMessageToWatch("SET_MAX_HR:$safeMaxHr")
     }
 
     fun checkGithubUpdates() {
-        _uiState.value = _uiState.value.copy(
-            updateStatusMessage = "Checking GitHub API (richiesamlie/LazyFitBike)..."
-        )
+        if (_uiState.value.isCheckingUpdates) return
+        _uiState.update {
+            it.copy(
+                isCheckingUpdates = true,
+                updateStatusMessage = "Checking GitHub API (richiesamlie/LazyFitBike)..."
+            )
+        }
         viewModelScope.launch {
-            val info = GithubUpdater.fetchLatestRelease()
-            if (info != null) {
-                val installedClean = _uiState.value.installedVersionName.trim().removePrefix("v")
-                val latestClean = info.tagName.trim().removePrefix("v")
-                val isSameVersion = installedClean.equals(latestClean, ignoreCase = true)
-                val statusMsg = if (isSameVersion) {
-                    "Up to date! Installed ${_uiState.value.installedVersionName} matches GitHub latest (${info.tagName})."
+            try {
+                val info = GithubUpdater.fetchLatestRelease()
+                if (info != null) {
+                    val installedClean = _uiState.value.installedVersionName.trim().removePrefix("v")
+                    val latestClean = info.tagName.trim().removePrefix("v")
+                    val isSameVersion = installedClean.equals(latestClean, ignoreCase = true)
+                    val statusMsg = if (isSameVersion) {
+                        "Up to date. Installed ${_uiState.value.installedVersionName} matches GitHub latest (${info.tagName})."
+                    } else {
+                        "Update available: ${info.tagName} (Installed: ${_uiState.value.installedVersionName})"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            latestReleaseTag = info.tagName,
+                            latestReleaseName = info.releaseName,
+                            latestPhoneApkUrl = info.phoneApkUrl,
+                            latestWatchApkUrl = info.watchApkUrl,
+                            latestPhoneApkSha256 = info.phoneApkSha256,
+                            latestWatchApkSha256 = info.watchApkSha256,
+                            updateStatusMessage = statusMsg
+                        )
+                    }
                 } else {
-                    "Update available: ${info.tagName} (Installed: ${_uiState.value.installedVersionName})"
+                    _uiState.update {
+                        it.copy(
+                            updateStatusMessage = "No release found yet or offline. Push a release to richiesamlie/LazyFitBike."
+                        )
+                    }
                 }
-                _uiState.value = _uiState.value.copy(
-                    latestReleaseTag = info.tagName,
-                    latestReleaseName = info.releaseName,
-                    latestPhoneApkUrl = info.phoneApkUrl,
-                    latestWatchApkUrl = info.watchApkUrl,
-                    updateStatusMessage = statusMsg
-                )
-            } else {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "No release found yet or offline. Push a release to richiesamlie/LazyFitBike."
-                )
+            } finally {
+                _uiState.update { it.copy(isCheckingUpdates = false) }
             }
         }
     }
 
     fun downloadAndInstallPhoneUpdate(context: Context) {
+        if (_uiState.value.isDownloadingUpdate) return
+        val appCtx = context.applicationContext
+        _uiState.update { it.copy(isDownloadingUpdate = true) }
         viewModelScope.launch {
-            var phoneUrl = _uiState.value.latestPhoneApkUrl
-            if (phoneUrl.isNullOrEmpty()) {
-                val info = GithubUpdater.fetchLatestRelease()
-                phoneUrl = info?.phoneApkUrl
-                if (info != null) {
-                    _uiState.value = _uiState.value.copy(
-                        latestReleaseTag = info.tagName,
-                        latestPhoneApkUrl = info.phoneApkUrl,
-                        latestWatchApkUrl = info.watchApkUrl
+            try {
+                var phoneUrl = _uiState.value.latestPhoneApkUrl
+                var expectedSha = _uiState.value.latestPhoneApkSha256
+                if (phoneUrl.isNullOrEmpty()) {
+                    val info = GithubUpdater.fetchLatestRelease()
+                    phoneUrl = info?.phoneApkUrl
+                    expectedSha = info?.phoneApkSha256
+                    if (info != null) {
+                        _uiState.update {
+                            it.copy(
+                                latestReleaseTag = info.tagName,
+                                latestPhoneApkUrl = info.phoneApkUrl,
+                                latestWatchApkUrl = info.watchApkUrl,
+                                latestPhoneApkSha256 = info.phoneApkSha256,
+                                latestWatchApkSha256 = info.watchApkSha256
+                            )
+                        }
+                    }
+                }
+                if (phoneUrl.isNullOrEmpty()) {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "No LazyFitBike-phone.apk asset found in latest GitHub release.")
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        updateDownloadProgress = 0,
+                        updateStatusMessage = "Downloading LazyFitBike-phone.apk from GitHub..."
                     )
                 }
-            }
-            if (phoneUrl.isNullOrEmpty()) {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "No LazyFitBike-phone.apk asset found in latest GitHub release."
+                val file = GithubUpdater.downloadApkToFile(
+                    context = appCtx,
+                    apkUrl = phoneUrl,
+                    targetFileName = "LazyFitBike-phone.apk",
+                    expectedSha256 = expectedSha,
+                    onProgress = { pct ->
+                        _uiState.update { it.copy(updateDownloadProgress = pct) }
+                    }
                 )
-                return@launch
-            }
-
-            _uiState.value = _uiState.value.copy(
-                updateDownloadProgress = 0,
-                updateStatusMessage = "Downloading LazyFitBike-phone.apk from GitHub..."
-            )
-            val file = GithubUpdater.downloadApkToFile(
-                context = context,
-                apkUrl = phoneUrl,
-                targetFileName = "LazyFitBike-phone.apk",
-                onProgress = { pct ->
-                    _uiState.value = _uiState.value.copy(updateDownloadProgress = pct)
+                if (file != null) {
+                    val installMsg = GithubUpdater.promptInstallApk(appCtx, file)
+                    _uiState.update {
+                        it.copy(
+                            updateDownloadProgress = 100,
+                            updateStatusMessage = installMsg
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "Failed to download or verify Phone APK from GitHub.")
+                    }
                 }
-            )
-            if (file != null) {
-                val installMsg = GithubUpdater.promptInstallApk(context, file)
-                _uiState.value = _uiState.value.copy(
-                    updateDownloadProgress = 100,
-                    updateStatusMessage = installMsg
-                )
-            } else {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "Failed to download Phone APK from GitHub."
-                )
+            } finally {
+                _uiState.update { it.copy(isDownloadingUpdate = false) }
             }
         }
     }
 
     fun downloadAndRelayWatchUpdate(context: Context) {
+        if (_uiState.value.isDownloadingUpdate) return
+        val appCtx = context.applicationContext
+        _uiState.update { it.copy(isDownloadingUpdate = true) }
         viewModelScope.launch {
-            var watchUrl = _uiState.value.latestWatchApkUrl
-            if (watchUrl.isNullOrEmpty()) {
-                val info = GithubUpdater.fetchLatestRelease()
-                watchUrl = info?.watchApkUrl
-                if (info != null) {
-                    _uiState.value = _uiState.value.copy(
-                        latestReleaseTag = info.tagName,
-                        latestPhoneApkUrl = info.phoneApkUrl,
-                        latestWatchApkUrl = info.watchApkUrl
+            try {
+                var watchUrl = _uiState.value.latestWatchApkUrl
+                var expectedSha = _uiState.value.latestWatchApkSha256
+                if (watchUrl.isNullOrEmpty()) {
+                    val info = GithubUpdater.fetchLatestRelease()
+                    watchUrl = info?.watchApkUrl
+                    expectedSha = info?.watchApkSha256
+                    if (info != null) {
+                        _uiState.update {
+                            it.copy(
+                                latestReleaseTag = info.tagName,
+                                latestPhoneApkUrl = info.phoneApkUrl,
+                                latestWatchApkUrl = info.watchApkUrl,
+                                latestPhoneApkSha256 = info.phoneApkSha256,
+                                latestWatchApkSha256 = info.watchApkSha256
+                            )
+                        }
+                    }
+                }
+                if (watchUrl.isNullOrEmpty()) {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "No LazyFitBike-watch.apk asset found in latest GitHub release.")
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        updateDownloadProgress = 0,
+                        updateStatusMessage = "Downloading LazyFitBike-watch.apk from GitHub..."
                     )
                 }
-            }
-            if (watchUrl.isNullOrEmpty()) {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "No LazyFitBike-watch.apk asset found in latest GitHub release."
+                val file = GithubUpdater.downloadApkToFile(
+                    context = appCtx,
+                    apkUrl = watchUrl,
+                    targetFileName = "LazyFitBike-watch.apk",
+                    expectedSha256 = expectedSha,
+                    onProgress = { pct ->
+                        _uiState.update { it.copy(updateDownloadProgress = pct) }
+                    }
                 )
-                return@launch
-            }
-
-            _uiState.value = _uiState.value.copy(
-                updateDownloadProgress = 0,
-                updateStatusMessage = "Downloading LazyFitBike-watch.apk from GitHub..."
-            )
-            val file = GithubUpdater.downloadApkToFile(
-                context = context,
-                apkUrl = watchUrl,
-                targetFileName = "LazyFitBike-watch.apk",
-                onProgress = { pct ->
-                    _uiState.value = _uiState.value.copy(updateDownloadProgress = pct)
+                if (file != null) {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "Streaming Watch APK over Bluetooth ChannelClient...")
+                    }
+                    val relayMsg = GithubUpdater.pushWatchApkOverBluetooth(appCtx, file)
+                    _uiState.update {
+                        it.copy(
+                            updateDownloadProgress = 100,
+                            updateStatusMessage = relayMsg
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "Failed to download or verify Watch APK from GitHub.")
+                    }
                 }
-            )
-            if (file != null) {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "Streaming Watch APK over Bluetooth ChannelClient..."
-                )
-                val relayMsg = GithubUpdater.pushWatchApkOverBluetooth(context, file)
-                _uiState.value = _uiState.value.copy(
-                    updateDownloadProgress = 100,
-                    updateStatusMessage = relayMsg
-                )
-            } else {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "Failed to download Watch APK from GitHub."
-                )
+            } finally {
+                _uiState.update { it.copy(isDownloadingUpdate = false) }
             }
         }
     }
 
     fun shareWatchUpdateApk(context: Context) {
+        if (_uiState.value.isDownloadingUpdate) return
+        val appCtx = context.applicationContext
+        _uiState.update { it.copy(isDownloadingUpdate = true) }
         viewModelScope.launch {
-            val cached = java.io.File(java.io.File(context.cacheDir, "updates"), "LazyFitBike-watch.apk")
-            if (cached.exists() && cached.length() > 0L) {
-                val msg = GithubUpdater.shareWatchApkFile(context, cached)
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = msg
-                )
-                return@launch
-            }
-            var watchUrl = _uiState.value.latestWatchApkUrl
-            if (watchUrl.isNullOrEmpty()) {
-                val info = GithubUpdater.fetchLatestRelease()
-                watchUrl = info?.watchApkUrl
-            }
-            if (watchUrl.isNullOrEmpty()) {
-                _uiState.value = _uiState.value.copy(
-                    updateStatusMessage = "Tap Check GitHub first to locate LazyFitBike-watch.apk."
-                )
-                return@launch
-            }
-            _uiState.value = _uiState.value.copy(
-                updateDownloadProgress = 0,
-                updateStatusMessage = "Downloading LazyFitBike-watch.apk for Share Sheet..."
-            )
-            val file = GithubUpdater.downloadApkToFile(
-                context = context,
-                apkUrl = watchUrl,
-                targetFileName = "LazyFitBike-watch.apk",
-                onProgress = { pct ->
-                    _uiState.value = _uiState.value.copy(updateDownloadProgress = pct)
+            try {
+                val cached = File(File(appCtx.cacheDir, "updates"), "LazyFitBike-watch.apk")
+                if (cached.exists() && cached.length() > 0L) {
+                    val msg = GithubUpdater.shareWatchApkFile(appCtx, cached)
+                    _uiState.update { it.copy(updateStatusMessage = msg) }
+                    return@launch
                 }
-            )
-            if (file != null) {
-                val msg = GithubUpdater.shareWatchApkFile(context, file)
-                _uiState.value = _uiState.value.copy(
-                    updateDownloadProgress = 100,
-                    updateStatusMessage = msg
+                var watchUrl = _uiState.value.latestWatchApkUrl
+                var expectedSha = _uiState.value.latestWatchApkSha256
+                if (watchUrl.isNullOrEmpty()) {
+                    val info = GithubUpdater.fetchLatestRelease()
+                    watchUrl = info?.watchApkUrl
+                    expectedSha = info?.watchApkSha256
+                }
+                if (watchUrl.isNullOrEmpty()) {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "Tap Check GitHub first to locate LazyFitBike-watch.apk.")
+                    }
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        updateDownloadProgress = 0,
+                        updateStatusMessage = "Downloading LazyFitBike-watch.apk for Share Sheet..."
+                    )
+                }
+                val file = GithubUpdater.downloadApkToFile(
+                    context = appCtx,
+                    apkUrl = watchUrl,
+                    targetFileName = "LazyFitBike-watch.apk",
+                    expectedSha256 = expectedSha,
+                    onProgress = { pct ->
+                        _uiState.update { it.copy(updateDownloadProgress = pct) }
+                    }
                 )
+                if (file != null) {
+                    val msg = GithubUpdater.shareWatchApkFile(appCtx, file)
+                    _uiState.update {
+                        it.copy(
+                            updateDownloadProgress = 100,
+                            updateStatusMessage = msg
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(updateStatusMessage = "Failed to download or verify Watch APK from GitHub.")
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isDownloadingUpdate = false) }
             }
+        }
+    }
+
+    private fun snapshotRecordedTrackPoints(): List<RecordedTrackPoint> {
+        return synchronized(recordedPoints) {
+            ArrayList(recordedPoints)
         }
     }
 
     fun exportAndShareStravaGpx(context: Context) {
-        val snapshot = ensureNonEmptyTrackPoints()
-        val effectiveTitle = _workoutSummary.value?.workoutName?.let { "$it - ${activeRoute.name}" }
-            ?: _workoutProgress.value?.workout?.name?.let { "$it - ${activeRoute.name}" }
-            ?: activeRoute.name
-        runCatching {
-            val file = StravaSyncManager.exportAndShareGpx(
-                context = context,
-                routeName = effectiveTitle,
-                trackPoints = snapshot
-            )
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Exported ${snapshot.size} GPS+HR+Watts points to ${file.name}"
-            )
-        }.onFailure { err ->
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Export failed: ${err.message}"
-            )
+        val snapshot = snapshotRecordedTrackPoints()
+        if (snapshot.isEmpty()) {
+            reportStatusError("No ride telemetry recorded yet. Pedal for a few seconds before exporting.")
+            return
         }
-    }
-
-    fun uploadDirectToStrava(accessToken: String) {
-        val snapshot = ensureNonEmptyTrackPoints()
         val effectiveTitle = _workoutSummary.value?.workoutName?.let { "$it - ${activeRoute.name}" }
             ?: _workoutProgress.value?.workout?.name?.let { "$it - ${activeRoute.name}" }
             ?: activeRoute.name
-        _uiState.value = _uiState.value.copy(
-            statusBannerMessage = "Uploading ${snapshot.size} GPS trackpoints to Strava API..."
-        )
+        val appCtx = context.applicationContext
         viewModelScope.launch {
-            val resultMsg = StravaSyncManager.uploadToStravaApi(
-                accessToken = accessToken,
-                routeName = effectiveTitle,
-                trackPoints = snapshot
-            )
-            _uiState.value = _uiState.value.copy(statusBannerMessage = resultMsg)
-        }
-    }
-
-    private fun ensureNonEmptyTrackPoints(): List<RecordedTrackPoint> {
-        synchronized(recordedPoints) {
-            if (recordedPoints.isNotEmpty()) {
-                return ArrayList(recordedPoints)
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    StravaSyncManager.writeStravaGpxToCache(appCtx, effectiveTitle, snapshot)
+                }.getOrNull()
+            }
+            if (file == null) {
+                reportStatusError("Failed to generate .GPX file.")
+                return@launch
+            }
+            val launched = StravaSyncManager.launchShareGpxChooser(context, effectiveTitle, file)
+            if (launched) {
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = "Exported ${snapshot.size} GPS+HR+Watts points to ${file.name}",
+                        isStatusError = false
+                    )
+                }
+            } else {
+                reportStatusError("No app available to share .GPX ride file.")
             }
         }
-        val baseNow = System.currentTimeMillis() - 15_000L
-        return (0..14).map { sec ->
-            val pt = GpsRouteEngine.interpolateAtDistance(activeRoute, sec * 7.5f)
-            RecordedTrackPoint(
-                lat = pt.lat,
-                lon = pt.lon,
-                eleMeters = pt.ele,
-                timestampEpochMs = baseNow + sec * 1000L,
-                watts = 195,
-                rpm = 86,
-                bpm = 144
+    }
+
+    fun uploadDirectToStrava(accessToken: String, onSuccess: () -> Unit = {}) {
+        if (_uiState.value.isUploadingStrava) return
+        val cleanToken = accessToken.trim()
+        if (cleanToken.isEmpty()) {
+            reportStatusError("Enter a valid Strava OAuth2 Access Token (scope: activity:write).")
+            return
+        }
+        val snapshot = snapshotRecordedTrackPoints()
+        if (snapshot.isEmpty()) {
+            reportStatusError("No trackpoints recorded yet. Pedal for a few seconds before uploading.")
+            return
+        }
+        val effectiveTitle = _workoutSummary.value?.workoutName?.let { "$it - ${activeRoute.name}" }
+            ?: _workoutProgress.value?.workout?.name?.let { "$it - ${activeRoute.name}" }
+            ?: activeRoute.name
+        _uiState.update {
+            it.copy(
+                isUploadingStrava = true,
+                statusBannerMessage = "Uploading ${snapshot.size} GPS trackpoints to Strava API...",
+                isStatusError = false
             )
+        }
+        viewModelScope.launch {
+            try {
+                val resultMsg = StravaSyncManager.uploadToStravaApi(
+                    accessToken = cleanToken,
+                    routeName = effectiveTitle,
+                    trackPoints = snapshot
+                )
+                val isSuccess = resultMsg.startsWith("Uploaded to Strava")
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = resultMsg,
+                        isStatusError = !isSuccess
+                    )
+                }
+                if (isSuccess) {
+                    onSuccess()
+                }
+            } finally {
+                _uiState.update { it.copy(isUploadingStrava = false) }
+            }
         }
     }
 
     fun toggleSensorMode() {
         val next = if (_uiState.value.sensorMode == "ANKLE") "WRIST" else "ANKLE"
-        _uiState.value = _uiState.value.copy(sensorMode = next)
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val nodeClient = Wearable.getNodeClient(getApplication<Application>())
-                val messageClient = Wearable.getMessageClient(getApplication<Application>())
-                val nodes = nodeClient.connectedNodes.await()
-                val payload = "SET_MODE:$next".toByteArray(Charsets.UTF_8)
-                for (node in nodes) {
-                    messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
-                    messageClient.sendMessage(node.id, "/velopulse/control", payload).await()
-                }
-            }
-        }
+        _uiState.update { it.copy(sensorMode = next) }
+        sendControlMessageToWatch("SET_MODE:$next")
     }
 
     fun changeGear(delta: Int) {
-        val nextGear = (_uiState.value.gear + delta).coerceIn(1, 12)
-        _uiState.value = _uiState.value.copy(gear = nextGear)
+        _uiState.update { it.copy(gear = (it.gear + delta).coerceIn(1, 12)) }
     }
 
     fun cycleCameraMode() {
-        val nextCam = when (_uiState.value.cameraMode) {
-            "CHASE" -> "POV"
-            "POV" -> "DRONE"
-            "DRONE" -> "MAP"
-            else -> "CHASE"
+        _uiState.update { current ->
+            val nextCam = when (current.cameraMode) {
+                "CHASE" -> "POV"
+                "POV" -> "DRONE"
+                "DRONE" -> "MAP"
+                else -> "CHASE"
+            }
+            current.copy(cameraMode = nextCam)
         }
-        _uiState.value = _uiState.value.copy(cameraMode = nextCam)
     }
 
     fun toggleDemoMode() {
-        val current = _uiState.value
-        val nextState = if (current.connectionState == ConnectionState.DEMO_MODE) {
-            if (System.currentTimeMillis() - lastWatchPacketTimeMs <= 3000L) {
-                ConnectionState.LIVE_WATCH
+        _uiState.update { current ->
+            val nextState = if (current.connectionState == ConnectionState.DEMO_MODE) {
+                if (lastWatchPacketElapsedMs > 0L && SystemClock.elapsedRealtime() - lastWatchPacketElapsedMs <= 3000L) {
+                    ConnectionState.LIVE_WATCH
+                } else {
+                    ConnectionState.WAITING_FOR_WATCH
+                }
             } else {
-                ConnectionState.WAITING_FOR_WATCH
+                ConnectionState.DEMO_MODE
             }
-        } else {
-            ConnectionState.DEMO_MODE
+            current.copy(connectionState = nextState)
         }
-        _uiState.value = current.copy(connectionState = nextState)
     }
 
     fun setDemoEffort(effort: Float) {
-        _uiState.value = _uiState.value.copy(
-            connectionState = ConnectionState.DEMO_MODE,
-            demoSliderEffort = effort.coerceIn(0f, 130f)
-        )
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.DEMO_MODE,
+                demoSliderEffort = effort.coerceIn(0f, 130f)
+            )
+        }
     }
 
     private fun tickWorkoutSecond(wInt: Int, rInt: Int, bpm: Int) {
@@ -1034,8 +1221,12 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         val workout = wp.workout
         val currentStep = wp.currentStep ?: return
 
-        workoutWattsHistory.add(wInt)
-        currentStepWattsSamples.add(wInt)
+        synchronized(workoutWattsHistory) {
+            workoutWattsHistory.add(wInt)
+        }
+        synchronized(currentStepWattsSamples) {
+            currentStepWattsSamples.add(wInt)
+        }
 
         // Calculate step target watts with ramp interpolation and intensity bias
         val baseFrac = if (currentStep.targetPowerFractionHigh != null && currentStep.durationSeconds > 0) {
@@ -1049,7 +1240,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         val stepTargetRpm = currentStep.targetCadenceRpm ?: 90
 
         val currentComp = WorkoutEngine.evaluateStepCompliance(wInt, stepTargetWatts)
-        val prompt = GeminiCoachEngine.generateLiveCoachingCue(
+        val prompt = WorkoutCoachEngine.generateLiveCoachingCue(
             AthleteCoachTelemetry(
                 currentWatts = wInt,
                 targetWatts = stepTargetWatts,
@@ -1060,7 +1251,8 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 stepRemainingSec = maxOf(0, currentStep.durationSeconds - (wp.stepElapsedSeconds + 1)),
                 stepName = currentStep.name,
                 slopeGradePercent = _uiState.value.slopeGradePercent,
-                isDrafting = _uiState.value.isDrafting
+                isDrafting = _uiState.value.isDrafting,
+                maxHr = physics.maxHr.toInt()
             )
         )
 
@@ -1073,9 +1265,11 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             tonePlayer.playCountdownPip()
         }
 
-        // Ramp Test exhaustion failure detection (if past warmup)
+        // Ramp Test exhaustion failure detection only during active ramp steps (never Warmup or Cooldown)
         var rampExhaustionTriggered = false
-        if (workout.category == WorkoutType.RAMP_TEST && wp.currentStepIndex > 0) {
+        val isRampWorkStep = workout.category == WorkoutType.RAMP_TEST &&
+            wp.currentStepIndex in 1 until workout.steps.lastIndex
+        if (isRampWorkStep) {
             if (rInt < 50 || (stepTargetWatts > 0 && wInt < (stepTargetWatts * 0.5f).roundToInt())) {
                 rampFailureSecondsCount++
             } else {
@@ -1088,7 +1282,9 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
         // Step completion or Ramp exhaustion
         if (nextStepElapsed >= currentStep.durationSeconds || rampExhaustionTriggered) {
-            val stepAvgWatts = if (currentStepWattsSamples.isNotEmpty()) currentStepWattsSamples.average().toInt() else wInt
+            val stepAvgWatts = synchronized(currentStepWattsSamples) {
+                if (currentStepWattsSamples.isNotEmpty()) currentStepWattsSamples.average().toInt() else wInt
+            }
             val meanStepBaseFrac = if (currentStep.targetPowerFractionHigh != null) {
                 (currentStep.targetPowerFraction + currentStep.targetPowerFractionHigh) * 0.5f
             } else {
@@ -1098,7 +1294,9 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             val stepFinalComp = WorkoutEngine.evaluateStepCompliance(stepAvgWatts, meanStepTargetWatts)
             val starsEarned = WorkoutEngine.starsForCompliance(stepFinalComp)
             val updatedStars = wp.earnedStars + starsEarned
-            currentStepWattsSamples.clear()
+            synchronized(currentStepWattsSamples) {
+                currentStepWattsSamples.clear()
+            }
             rampFailureSecondsCount = 0
 
             val nextStepIndex = wp.currentStepIndex + 1
@@ -1166,12 +1364,22 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun finishWorkout(finalProgress: WorkoutProgress) {
         val workout = finalProgress.workout
-        val wattsList = ArrayList(workoutWattsHistory)
+        val wattsList = synchronized(workoutWattsHistory) {
+            val copy = ArrayList(workoutWattsHistory)
+            workoutWattsHistory.clear()
+            copy
+        }
+        synchronized(currentStepWattsSamples) {
+            currentStepWattsSamples.clear()
+        }
         val np = WorkoutEngine.computeNormalizedPower(wattsList)
         val ifVal = WorkoutEngine.computeIntensityFactor(np, physics.ftpWatts.toInt())
         val tss = WorkoutEngine.computeTss(finalProgress.totalElapsedSeconds, np, ifVal, physics.ftpWatts.toInt())
 
-        val detectedFtp = if (workout.category == WorkoutType.RAMP_TEST) {
+        val detectedFtp = if (workout.category == WorkoutType.RAMP_TEST &&
+            finalProgress.currentStepIndex >= 1 &&
+            wattsList.size >= 60
+        ) {
             WorkoutEngine.calculateRampTestFtp(wattsList)
         } else {
             null
@@ -1217,29 +1425,40 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
         sendControlMessageToWatch("END_WORKOUT")
 
-        val debrief = GeminiCoachEngine.generatePostRideDebrief(summary, _uiState.value.riderWeightKg)
+        val debrief = WorkoutCoachEngine.generatePostRideDebrief(summary, _uiState.value.riderWeightKg)
 
         _uiState.update {
             it.copy(
                 isWorkoutActive = false,
                 isWorkoutPaused = false,
                 isWorkoutSummaryModalOpen = true,
-                statusBannerMessage = "Workout Complete! ${summary.workoutName}: TSS $tss, NP ${np}W",
+                isMapModalOpen = false,
+                isStravaModalOpen = false,
+                isUpdateModalOpen = false,
+                isProfileModalOpen = false,
+                isWorkoutModalOpen = false,
+                isExitConfirmModalOpen = false,
+                statusBannerMessage = "Workout Complete: ${summary.workoutName} (TSS $tss, NP ${np}W)",
+                isStatusError = false,
                 aiCoachDebrief = debrief
             )
         }
     }
 
     private fun sendWorkoutStepToWatch(watts: Int, rpm: Int, remainingSec: Int, zone: Int, title: String) {
+        val safeTitle = title.replace("|", " ").replace(Regex("""[\r\n]+"""), " ").trim().take(40)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val nodeClient = Wearable.getNodeClient(getApplication<Application>())
-                val messageClient = Wearable.getMessageClient(getApplication<Application>())
-                val nodes = nodeClient.connectedNodes.await()
-                val payload = "WORKOUT_STEP:$watts|$rpm|$remainingSec|$zone|$title".toByteArray(Charsets.UTF_8)
+                val appCtx = getApplication<Application>()
+                val nodes = withTimeoutOrNull(3000L) {
+                    Wearable.getNodeClient(appCtx).connectedNodes.await()
+                }.orEmpty()
+                val messageClient = Wearable.getMessageClient(appCtx)
+                val payload = "WORKOUT_STEP:$watts|$rpm|$remainingSec|$zone|$safeTitle".toByteArray(Charsets.UTF_8)
                 for (node in nodes) {
-                    messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
-                    messageClient.sendMessage(node.id, "/velopulse/control", payload).await()
+                    withTimeoutOrNull(3000L) {
+                        messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
+                    }
                 }
             }
         }
@@ -1248,32 +1467,39 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendControlMessageToWatch(cmd: String) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val nodeClient = Wearable.getNodeClient(getApplication<Application>())
-                val messageClient = Wearable.getMessageClient(getApplication<Application>())
-                val nodes = nodeClient.connectedNodes.await()
+                val appCtx = getApplication<Application>()
+                val nodes = withTimeoutOrNull(3000L) {
+                    Wearable.getNodeClient(appCtx).connectedNodes.await()
+                }.orEmpty()
+                val messageClient = Wearable.getMessageClient(appCtx)
                 val payload = cmd.toByteArray(Charsets.UTF_8)
                 for (node in nodes) {
-                    messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
-                    messageClient.sendMessage(node.id, "/velopulse/control", payload).await()
+                    withTimeoutOrNull(3000L) {
+                        messageClient.sendMessage(node.id, "/lazyfitbike/control", payload).await()
+                    }
                 }
             }
         }
     }
 
     fun startWorkout(workout: Workout) {
-        workoutWattsHistory.clear()
-        currentStepWattsSamples.clear()
+        if (workout.steps.isEmpty()) {
+            reportStatusError("Cannot start empty workout.")
+            return
+        }
+        synchronized(workoutWattsHistory) {
+            workoutWattsHistory.clear()
+        }
+        synchronized(currentStepWattsSamples) {
+            currentStepWattsSamples.clear()
+        }
         rampFailureSecondsCount = 0
         workoutAccumulatorSec = 0f
-        lastWorkoutTickSec = -1
+        lastWorkoutTickSec = 0
 
-        val firstStep = workout.steps.firstOrNull()
-        val targetW = if (firstStep != null) {
-            (firstStep.targetPowerFraction * physics.ftpWatts).roundToInt()
-        } else {
-            0
-        }
-        val targetR = firstStep?.targetCadenceRpm ?: 90
+        val firstStep = workout.steps.first()
+        val targetW = (firstStep.targetPowerFraction * physics.ftpWatts).roundToInt()
+        val targetR = firstStep.targetCadenceRpm ?: 90
 
         val progress = WorkoutProgress(
             workout = workout,
@@ -1293,66 +1519,73 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         _workoutProgress.value = progress
         _workoutSummary.value = null
 
-        _uiState.value = _uiState.value.copy(
-            isWorkoutModalOpen = false,
-            isWorkoutSummaryModalOpen = false,
-            isWorkoutActive = true,
-            workoutName = workout.name,
-            workoutTargetWatts = targetW,
-            workoutTargetRpm = targetR,
-            workoutStepRemainingSec = firstStep?.durationSeconds ?: 0,
-            workoutStepIndex = 0,
-            workoutTotalSteps = workout.steps.size,
-            workoutStepName = firstStep?.name ?: "",
-            workoutCompliancePercent = 100f,
-            workoutEarnedStars = 0,
-            workoutPacingPrompt = "ON TARGET",
-            workoutIntensityBiasPercent = 0,
-            isWorkoutPaused = false,
-            statusBannerMessage = "Started workout: ${workout.name}"
-        )
+        _uiState.update {
+            it.copy(
+                isWorkoutModalOpen = false,
+                isWorkoutSummaryModalOpen = false,
+                isWorkoutActive = true,
+                workoutName = workout.name,
+                workoutTargetWatts = targetW,
+                workoutTargetRpm = targetR,
+                workoutStepRemainingSec = firstStep.durationSeconds,
+                workoutStepIndex = 0,
+                workoutTotalSteps = workout.steps.size,
+                workoutStepName = firstStep.name,
+                workoutCompliancePercent = 100f,
+                workoutEarnedStars = 0,
+                workoutPacingPrompt = "ON TARGET",
+                workoutIntensityBiasPercent = 0,
+                isWorkoutPaused = false,
+                statusBannerMessage = "Started workout: ${workout.name}",
+                isStatusError = false
+            )
+        }
 
         tonePlayer.playStepTransitionChime()
 
-        if (firstStep != null) {
-            sendWorkoutStepToWatch(
-                watts = targetW,
-                rpm = targetR,
-                remainingSec = firstStep.durationSeconds,
-                zone = firstStep.zone,
-                title = firstStep.name
-            )
-        }
+        sendWorkoutStepToWatch(
+            watts = targetW,
+            rpm = targetR,
+            remainingSec = firstStep.durationSeconds,
+            zone = firstStep.zone,
+            title = firstStep.name
+        )
     }
 
     fun pauseWorkout() {
         val wp = _workoutProgress.value ?: return
         _workoutProgress.value = wp.copy(isPaused = true)
-        _uiState.value = _uiState.value.copy(isWorkoutPaused = true)
+        _uiState.update { it.copy(isWorkoutPaused = true) }
     }
 
     fun resumeWorkout() {
         val wp = _workoutProgress.value ?: return
         _workoutProgress.value = wp.copy(isPaused = false)
-        _uiState.value = _uiState.value.copy(isWorkoutPaused = false)
+        _uiState.update { it.copy(isWorkoutPaused = false) }
     }
 
     fun skipWorkoutStep() {
         val wp = _workoutProgress.value ?: return
         if (wp.isCompleted) return
         val nextIndex = wp.currentStepIndex + 1
+        val skippedRemaining = maxOf(0, (wp.currentStep?.durationSeconds ?: 0) - wp.stepElapsedSeconds)
+        val adjustedTotalElapsed = wp.totalElapsedSeconds + skippedRemaining
+
         if (nextIndex < wp.workout.steps.size) {
             val nextStep = wp.workout.steps[nextIndex]
             val biasedFrac = nextStep.targetPowerFraction * (1f + wp.intensityBiasPercent / 100f)
             val targetW = (biasedFrac * physics.ftpWatts).roundToInt()
             val targetR = nextStep.targetCadenceRpm ?: 90
 
-            currentStepWattsSamples.clear()
+            synchronized(currentStepWattsSamples) {
+                currentStepWattsSamples.clear()
+            }
             rampFailureSecondsCount = 0
 
             _workoutProgress.value = wp.copy(
                 currentStepIndex = nextIndex,
                 stepElapsedSeconds = 0,
+                totalElapsedSeconds = adjustedTotalElapsed,
                 targetWatts = targetW,
                 targetCadenceRpm = targetR,
                 currentStepCompliancePercent = 100f,
@@ -1361,7 +1594,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             tonePlayer.playStepTransitionChime()
             sendWorkoutStepToWatch(targetW, targetR, nextStep.durationSeconds, nextStep.zone, nextStep.name)
         } else {
-            finishWorkout(wp)
+            finishWorkout(wp.copy(totalElapsedSeconds = adjustedTotalElapsed))
         }
     }
 
@@ -1404,15 +1637,20 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopWorkout() {
         val wp = _workoutProgress.value
-        if (wp != null && !wp.isCompleted && workoutWattsHistory.isNotEmpty()) {
+        val hasRecordedWatts = synchronized(workoutWattsHistory) { workoutWattsHistory.isNotEmpty() }
+        if (wp != null && !wp.isCompleted && hasRecordedWatts) {
             val completedStepsStars = (wp.currentStepIndex * 3).coerceAtLeast(3)
             finishWorkout(wp.copy(maxStarsPossible = completedStepsStars))
             return
         }
 
         _workoutProgress.value = null
-        currentStepWattsSamples.clear()
-        workoutWattsHistory.clear()
+        synchronized(currentStepWattsSamples) {
+            currentStepWattsSamples.clear()
+        }
+        synchronized(workoutWattsHistory) {
+            workoutWattsHistory.clear()
+        }
         rampFailureSecondsCount = 0
 
         _uiState.update {
@@ -1441,9 +1679,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             startWorkout(parsed)
             true
         } else {
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Could not parse .ZWO file: check file format."
-            )
+            reportStatusError("Could not parse .ZWO file: check file format.")
             false
         }
     }
@@ -1458,15 +1694,20 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             maxHr = _uiState.value.maxHr,
             riderAge = _uiState.value.riderAge
         )
-        _uiState.value = _uiState.value.copy(
-            isWorkoutSummaryModalOpen = false,
-            statusBannerMessage = "Updated FTP to $safeFtp W and synced to watch!"
-        )
+        _uiState.update {
+            it.copy(
+                isWorkoutSummaryModalOpen = false,
+                statusBannerMessage = "Updated FTP to $safeFtp W and synced to watch.",
+                isStatusError = false
+            )
+        }
     }
 
-    private fun resolveOrSynthesizeSummary(): WorkoutSummary {
+    private fun resolveRealSummary(): WorkoutSummary? {
         _workoutSummary.value?.let { return it }
-        val points = ensureNonEmptyTrackPoints()
+        val points = snapshotRecordedTrackPoints()
+        if (points.isEmpty()) return null
+
         val wattsList = points.map { it.watts }
         val ftp = physics.ftpWatts.toInt()
         val np = WorkoutEngine.computeNormalizedPower(wattsList)
@@ -1489,64 +1730,136 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             tss = tss,
             timeInZones = zoneTimes,
             overallCompliancePercent = 100f,
-            totalStarsEarned = 3,
-            maxStarsPossible = 3,
+            totalStarsEarned = 0,
+            maxStarsPossible = 0,
             detectedFtpWatts = null,
             previousFtpWatts = ftp
         )
     }
 
     fun exportAndShareGoogleSheets(context: Context) {
-        val summary = resolveOrSynthesizeSummary()
-        val file = GoogleSheetsSyncManager.exportAndShareGoogleSheetsCsv(
-            context = context,
-            summary = summary,
-            routeName = activeRoute.name,
-            riderWeightKg = _uiState.value.riderWeightKg,
-            distanceKm = _uiState.value.distanceKm,
-            caloriesKcal = _uiState.value.caloriesKcal,
-            avgRpm = _uiState.value.avgRpm,
-            avgBpm = _uiState.value.avgBpm
-        )
-        if (file != null) {
-            _uiState.update {
-                it.copy(statusBannerMessage = "Exported telemetry CSV + copied TSV row to clipboard")
+        val summary = resolveRealSummary()
+        if (summary == null) {
+            reportStatusError("No ride telemetry recorded yet. Pedal for a few seconds before exporting.")
+            return
+        }
+        val appCtx = context.applicationContext
+        val routeName = activeRoute.name
+        val weightKg = _uiState.value.riderWeightKg
+        val distKm = _uiState.value.distanceKm
+        val kcal = _uiState.value.caloriesKcal
+        val avgR = _uiState.value.avgRpm
+        val avgB = _uiState.value.avgBpm
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    GoogleSheetsSyncManager.writeCsvAndTsv(
+                        context = appCtx,
+                        summary = summary,
+                        routeName = routeName,
+                        riderWeightKg = weightKg,
+                        distanceKm = distKm,
+                        caloriesKcal = kcal,
+                        avgRpm = avgR,
+                        avgBpm = avgB
+                    )
+                }.getOrNull()
+            }
+            if (result == null) {
+                reportStatusError("Failed to write telemetry CSV.")
+                return@launch
+            }
+            val launched = GoogleSheetsSyncManager.launchShareSheetsCsv(context, result.first, routeName, result.second)
+            if (launched) {
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = "Exported telemetry CSV and copied TSV row to clipboard.",
+                        isStatusError = false
+                    )
+                }
+            } else {
+                reportStatusError("No app available to open telemetry CSV.")
             }
         }
     }
 
     fun exportAndShareCanvaStory(context: Context) {
-        val summary = resolveOrSynthesizeSummary()
-        val file = CanvaShareCardGenerator.generateAndShareStoryCard(
-            context = context,
-            summary = summary,
-            routeName = activeRoute.name,
-            routeRegion = activeRoute.region,
-            riderWeightKg = _uiState.value.riderWeightKg,
-            distanceKm = _uiState.value.distanceKm,
-            caloriesKcal = _uiState.value.caloriesKcal,
-            avgRpm = _uiState.value.avgRpm,
-            avgBpm = _uiState.value.avgBpm,
-            elevationWaypoints = activeRoute.waypoints
-        )
-        if (file != null) {
-            _uiState.update {
-                it.copy(statusBannerMessage = "Created 1080x1920 Story Card & opened share sheet")
+        val summary = resolveRealSummary()
+        if (summary == null) {
+            reportStatusError("No ride telemetry recorded yet. Pedal for a few seconds before creating a Story Card.")
+            return
+        }
+        val appCtx = context.applicationContext
+        val routeName = activeRoute.name
+        val routeRegion = activeRoute.region
+        val waypoints = activeRoute.waypoints
+        val weightKg = _uiState.value.riderWeightKg
+        val distKm = _uiState.value.distanceKm
+        val kcal = _uiState.value.caloriesKcal
+        val avgR = _uiState.value.avgRpm
+        val avgB = _uiState.value.avgBpm
+        val isVerifiedWatch = _uiState.value.connectionState == ConnectionState.LIVE_WATCH
+
+        viewModelScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                CanvaShareCardGenerator.generateStoryCardFile(
+                    context = appCtx,
+                    summary = summary,
+                    routeName = routeName,
+                    routeRegion = routeRegion,
+                    riderWeightKg = weightKg,
+                    distanceKm = distKm,
+                    caloriesKcal = kcal,
+                    avgRpm = avgR,
+                    avgBpm = avgB,
+                    elevationWaypoints = waypoints,
+                    isLiveWatchVerified = isVerifiedWatch
+                )
+            }
+            if (file == null) {
+                reportStatusError("Failed to generate Story Card image.")
+                return@launch
+            }
+            val launched = CanvaShareCardGenerator.shareStoryCardFile(context, file, routeName)
+            if (launched) {
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = "Created 1080x1920 Story Card and opened share sheet.",
+                        isStatusError = false
+                    )
+                }
+            } else {
+                reportStatusError("No app available to share Story Card.")
             }
         }
     }
 
     fun backupRideToGoogleDrive(context: Context) {
-        val snapshot = ensureNonEmptyTrackPoints()
+        val snapshot = snapshotRecordedTrackPoints()
+        if (snapshot.isEmpty()) {
+            reportStatusError("No ride telemetry recorded yet. Pedal for a few seconds before backing up.")
+            return
+        }
         val effectiveTitle = _workoutSummary.value?.workoutName?.let { "$it - ${activeRoute.name}" }
             ?: _workoutProgress.value?.workout?.name?.let { "$it - ${activeRoute.name}" }
             ?: activeRoute.name
-        runCatching {
-            val gpxXml = StravaSyncManager.buildStravaGpxXml(effectiveTitle, snapshot)
-            val ridesDir = java.io.File(context.cacheDir, "rides").apply { mkdirs() }
-            val fileName = GoogleDriveSyncManager.buildBackupFileName("GPX", effectiveTitle, "gpx")
-            val file = java.io.File(ridesDir, fileName).apply {
-                writeText(gpxXml, Charsets.UTF_8)
+        val appCtx = context.applicationContext
+
+        viewModelScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    val gpxXml = StravaSyncManager.buildStravaGpxXml(effectiveTitle, snapshot)
+                    val ridesDir = File(appCtx.cacheDir, "rides").apply { mkdirs() }
+                    val fileName = GoogleDriveSyncManager.buildBackupFileName("GPX", effectiveTitle, "gpx")
+                    File(ridesDir, fileName).apply {
+                        writeText(gpxXml, Charsets.UTF_8)
+                    }
+                }.getOrNull()
+            }
+            if (file == null) {
+                reportStatusError("Failed to prepare Google Drive backup file.")
+                return@launch
             }
             val success = GoogleDriveSyncManager.launchGoogleDriveBackup(
                 context = context,
@@ -1554,14 +1867,15 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 mimeType = "application/gpx+xml"
             )
             if (success) {
-                _uiState.value = _uiState.value.copy(
-                    statusBannerMessage = "Backing up ${file.name} to Google Drive Vault"
-                )
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = "Backing up ${file.name} to Google Drive Vault.",
+                        isStatusError = false
+                    )
+                }
+            } else {
+                reportStatusError("No app available to receive Drive backup.")
             }
-        }.onFailure { err ->
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Drive backup failed: ${err.message}"
-            )
         }
     }
 
@@ -1612,6 +1926,7 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun dispatchSpectatorPacket(
         endpoint: String,
+        authToken: String,
         packet: SpectatorPacket,
         bypassThrottle: Boolean
     ) {
@@ -1620,9 +1935,12 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             spectatorEndpoint = endpoint,
             packet = packet,
             bypassThrottle = bypassThrottle,
+            authToken = authToken,
             onCheerReceived = { cheerMsg ->
                 tonePlayer.playStepTransitionChime()
-                _uiState.update { it.copy(statusBannerMessage = cheerMsg) }
+                _uiState.update {
+                    it.copy(statusBannerMessage = "Cheer: $cheerMsg", isStatusError = false)
+                }
             },
             onDiagnostics = { result ->
                 if (result.errorMessage == "Throttled") return@broadcastAsync
@@ -1645,39 +1963,49 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun setSpectatorEndpointUrl(url: String) {
+    fun setSpectatorEndpointUrl(url: String, authToken: String = _uiState.value.spectatorAuthToken) {
         val raw = url.trim()
+        val cleanToken = authToken.trim()
         val normalized = TelemetryBroadcaster.normalizeEndpointUrl(raw)
         if (raw.isNotEmpty() && normalized.isEmpty()) {
             _uiState.update {
                 it.copy(
                     isSpectatorConnected = false,
                     spectatorConnectionStatus = "Invalid URL. Enter e.g. your-app.vercel.app",
-                    statusBannerMessage = "Invalid Live Spectator URL"
+                    statusBannerMessage = "Invalid Live Spectator URL",
+                    isStatusError = true
                 )
             }
             return
         }
 
-        val prefs = getApplication<Application>()
-            .getSharedPreferences("lazyfitbike_rider_profile", Context.MODE_PRIVATE)
-        prefs.edit().putString("spectatorEndpointUrl", normalized).apply()
+        val appCtx = getApplication<Application>()
+        appCtx.getSharedPreferences("lazyfitbike_rider_profile", Context.MODE_PRIVATE)
+            .edit()
+            .putString("spectatorEndpointUrl", normalized)
+            .apply()
+        appCtx.getSharedPreferences("lazyfitbike_secrets", Context.MODE_PRIVATE)
+            .edit()
+            .putString("spectatorAuthToken", cleanToken)
+            .apply()
 
-        val nowMs = System.currentTimeMillis()
-        lastIdleSpectatorHeartbeatMs = nowMs
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        lastIdleSpectatorHeartbeatMs = nowElapsedMs
         _uiState.update {
             it.copy(
                 spectatorEndpointUrl = normalized,
+                spectatorAuthToken = cleanToken,
                 isSpectatorConnected = null,
                 spectatorConnectionStatus = if (normalized.isNotEmpty()) "Connecting to $normalized..." else "",
-                statusBannerMessage = if (normalized.isNotEmpty()) "Live Spectator URL: $normalized" else "Spectator broadcast disabled"
+                statusBannerMessage = if (normalized.isNotEmpty()) "Live Spectator URL: $normalized" else "Spectator broadcast disabled",
+                isStatusError = false
             )
         }
 
         if (normalized.isNotEmpty()) {
             val current = _uiState.value
             val packet = buildSpectatorPacket(
-                nowMs = nowMs,
+                nowMs = System.currentTimeMillis(),
                 powerWatts = current.watts,
                 heartRateBpm = current.bpm,
                 cadenceRpm = current.rpm,
@@ -1698,39 +2026,71 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 workoutTargetWatts = current.workoutTargetWatts,
                 workoutRemainingSec = current.workoutStepRemainingSec
             )
-            dispatchSpectatorPacket(normalized, packet, bypassThrottle = true)
+            dispatchSpectatorPacket(normalized, cleanToken, packet, bypassThrottle = true)
         }
     }
 
     fun setGoogleMapsApiKey(apiKey: String) {
         val cleanKey = apiKey.trim()
-        val prefs = getApplication<Application>()
-            .getSharedPreferences("lazyfitbike_rider_profile", Context.MODE_PRIVATE)
-        prefs.edit().putString("googleMapsApiKey", cleanKey).apply()
+        getApplication<Application>()
+            .getSharedPreferences("lazyfitbike_secrets", Context.MODE_PRIVATE)
+            .edit()
+            .putString("googleMapsApiKey", cleanKey)
+            .apply()
         GpsRouteEngine.googleMapsApiKey = cleanKey.ifBlank { null }
         _uiState.update {
             it.copy(
                 googleMapsApiKey = cleanKey,
                 statusBannerMessage = if (cleanKey.isNotEmpty()) {
-                    "Google Maps Platform Routes v2 (Bicycle) + Real Elevation enabled!"
+                    "Google Maps Platform Routes v2 (Bicycle) + Real Elevation enabled."
                 } else {
-                    "Reverted to free OSRM road routing"
-                }
+                    "Reverted to OSRM road routing."
+                },
+                isStatusError = false
             )
         }
     }
 
+    private fun clearActiveLocationListener() {
+        locationTimeoutJob?.cancel()
+        locationTimeoutJob = null
+        val listener = activeLocationListener
+        val mgr = activeLocationManager
+        if (listener != null && mgr != null) {
+            runCatching { mgr.removeUpdates(listener) }
+        }
+        activeLocationListener = null
+        activeLocationManager = null
+    }
+
     @android.annotation.SuppressLint("MissingPermission")
     fun centerMapOnMyLocation(context: Context) {
-        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+        val appCtx = context.applicationContext
+        val hasFine = ContextCompat.checkSelfPermission(
+            appCtx,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            appCtx,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasFine && !hasCoarse) {
+            reportStatusError("Location permission required. Grant permission or tap any 2 points on the map.")
+            return
+        }
+
+        clearActiveLocationListener()
+
+        val locationManager = appCtx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val providers = listOf(
             "fused",
-            android.location.LocationManager.GPS_PROVIDER,
-            android.location.LocationManager.NETWORK_PROVIDER,
-            android.location.LocationManager.PASSIVE_PROVIDER
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
         )
 
-        var bestLocation: android.location.Location? = null
+        var bestLocation: Location? = null
         if (locationManager != null) {
             for (provider in providers) {
                 val loc = runCatching { locationManager.getLastKnownLocation(provider) }.getOrNull()
@@ -1740,28 +2100,34 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        var gotHardwareFix = false
+        val gotHardwareFix = AtomicBoolean(false)
         if (bestLocation != null) {
-            gotHardwareFix = true
+            gotHardwareFix.set(true)
             applyDetectedUserLocation(bestLocation.latitude, bestLocation.longitude)
-        } else {
-            _uiState.update { it.copy(statusBannerMessage = "Acquiring live GPS / Network location...") }
+            return
+        }
+
+        _uiState.update {
+            it.copy(statusBannerMessage = "Acquiring live GPS / Network location...", isStatusError = false)
         }
 
         if (locationManager != null) {
-            val listener = object : android.location.LocationListener {
-                override fun onLocationChanged(location: android.location.Location) {
-                    gotHardwareFix = true
-                    runCatching { locationManager.removeUpdates(this) }
-                    applyDetectedUserLocation(location.latitude, location.longitude)
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    if (gotHardwareFix.compareAndSet(false, true)) {
+                        clearActiveLocationListener()
+                        applyDetectedUserLocation(location.latitude, location.longitude)
+                    }
                 }
                 override fun onProviderEnabled(provider: String) {}
                 override fun onProviderDisabled(provider: String) {}
                 @Deprecated("Deprecated in Java")
-                override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
             }
+            activeLocationManager = locationManager
+            activeLocationListener = listener
 
-            for (prov in listOf("fused", android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.GPS_PROVIDER)) {
+            for (prov in listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)) {
                 val enabled = runCatching { locationManager.isProviderEnabled(prov) }.getOrDefault(false)
                 if (enabled) {
                     runCatching {
@@ -1770,27 +2136,32 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                             0L,
                             0f,
                             listener,
-                            android.os.Looper.getMainLooper()
+                            Looper.getMainLooper()
                         )
                     }
                 }
             }
+
+            locationTimeoutJob = viewModelScope.launch {
+                delay(15_000L)
+                if (!gotHardwareFix.get()) {
+                    clearActiveLocationListener()
+                }
+            }
         }
 
-        if (!gotHardwareFix) {
-            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                val ipLatLon = fetchIpFallbackLocation()
-                if (ipLatLon != null && !gotHardwareFix) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        if (!gotHardwareFix) {
-                            applyDetectedUserLocation(ipLatLon.first, ipLatLon.second)
-                        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val ipLatLon = fetchIpFallbackLocation()
+            if (ipLatLon != null && !gotHardwareFix.get()) {
+                withContext(Dispatchers.Main) {
+                    if (!gotHardwareFix.get()) {
+                        applyDetectedUserLocation(ipLatLon.first, ipLatLon.second)
                     }
-                } else if (!gotHardwareFix) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        _uiState.update {
-                            it.copy(statusBannerMessage = "Please enable Device Location (GPS) or tap any 2 points on the map.")
-                        }
+                }
+            } else if (!gotHardwareFix.get()) {
+                withContext(Dispatchers.Main) {
+                    if (!gotHardwareFix.get()) {
+                        reportStatusError("Enable Device Location (GPS) or tap any 2 points on the map.")
                     }
                 }
             }
@@ -1801,21 +2172,32 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
         val urls = listOf("https://ipwho.is/", "https://get.geojs.io/v1/ip/geo.json")
         for (urlStr in urls) {
             val res = runCatching {
-                val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 4000
                     setRequestProperty("User-Agent", "LazyFitBike-Android/${BuildConfig.VERSION_NAME}")
                 }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val json = org.json.JSONObject(body)
-                    val lat = json.optString("latitude").toDoubleOrNull()
-                    val lon = json.optString("longitude").toDoubleOrNull()
-                    if (lat != null && lon != null && (lat != 0.0 || lon != 0.0)) {
-                        Pair(lat, lon)
-                    } else null
-                } else null
+                try {
+                    if (conn.responseCode in 200..299) {
+                        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val json = org.json.JSONObject(body)
+                        val lat = json.optString("latitude").toDoubleOrNull()
+                        val lon = json.optString("longitude").toDoubleOrNull()
+                        if (lat != null && lon != null &&
+                            lat.isFinite() && lon.isFinite() &&
+                            lat in -85.0511..85.0511 && lon in -180.0..180.0 &&
+                            (lat != 0.0 || lon != 0.0)
+                        ) {
+                            Pair(lat, lon)
+                        } else null
+                    } else {
+                        runCatching { conn.errorStream?.close() }
+                        null
+                    }
+                } finally {
+                    conn.disconnect()
+                }
             }.getOrNull()
             if (res != null) return res
         }
@@ -1823,21 +2205,40 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyDetectedUserLocation(lat: Double, lon: Double) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -85.0511..85.0511 || lon !in -180.0..180.0) {
+            return
+        }
+        val hasRideInProgress = synchronized(recordedPoints) { recordedPoints.isNotEmpty() } ||
+            _workoutProgress.value != null
+        val statusMsg = String.format(
+            Locale.US,
+            "Located (%.4f, %.4f) as Start Pin. Tap any Destination on the map.",
+            lat,
+            lon
+        )
+
+        if (hasRideInProgress) {
+            _uiState.update {
+                it.copy(
+                    mapCenterTriggerId = System.currentTimeMillis(),
+                    mapCenterLat = lat,
+                    mapCenterLon = lon,
+                    statusBannerMessage = "Centered map at (%.4f, %.4f). Active ride preserved.".format(Locale.US, lat, lon),
+                    isStatusError = false
+                )
+            }
+            return
+        }
+
         val starterRoute = GpsRouteEngine.buildRouteFromRawPoints(
             id = "custom_gps_${System.currentTimeMillis()}",
             name = "My GPS Location",
-            region = String.format(java.util.Locale.US, "GPS (%.4f, %.4f)", lat, lon),
+            region = String.format(Locale.US, "GPS (%.4f, %.4f)", lat, lon),
             rawPoints = listOf(
                 Triple(lat, lon, 50.0),
-                Triple(lat + 0.0022, lon + 0.0022, 54.0),
-                Triple(lat + 0.0045, lon + 0.0045, 58.0)
+                Triple((lat + 0.0022).coerceIn(-85.0, 85.0), ((lon + 0.0022 + 180.0) % 360.0) - 180.0, 54.0),
+                Triple((lat + 0.0045).coerceIn(-85.0, 85.0), ((lon + 0.0045 + 180.0) % 360.0) - 180.0, 58.0)
             )
-        )
-        val statusMsg = String.format(
-            java.util.Locale.US,
-            "📍 Located (%.4f, %.4f) as Start Pin! Tap any Destination on the map.",
-            lat,
-            lon
         )
         applyNewRoute(starterRoute, statusMsg)
         _uiState.update {
@@ -1845,12 +2246,15 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
                 mapCenterTriggerId = System.currentTimeMillis(),
                 mapCenterLat = lat,
                 mapCenterLon = lon,
-                statusBannerMessage = statusMsg
+                statusBannerMessage = statusMsg,
+                isStatusError = false
             )
         }
-        viewModelScope.launch {
-            val roadStarter = GpsRouteEngine.fetchBestRoute(lat, lon, lat + 0.005, lon + 0.005)
-            if (roadStarter != null && _uiState.value.activeRouteId == starterRoute.id) {
+        customRouteJob?.cancel()
+        customRouteJob = viewModelScope.launch {
+            val roadStarter = GpsRouteEngine.fetchBestRoute(lat, lon, (lat + 0.005).coerceIn(-85.0, 85.0), lon)
+            val stillIdle = synchronized(recordedPoints) { recordedPoints.isEmpty() } && _workoutProgress.value == null
+            if (roadStarter != null && stillIdle && _uiState.value.activeRouteId == starterRoute.id) {
                 val snapped = roadStarter.copy(
                     id = starterRoute.id,
                     name = "My GPS Location",
@@ -1862,7 +2266,12 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startAiGeneratedWorkout(prompt: String) {
-        val workout = GeminiCoachEngine.synthesizeWorkoutFromPrompt(prompt, _uiState.value.ftpWatts)
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) {
+            reportStatusError("Enter a workout goal (e.g. '45 min sweet spot') first.")
+            return
+        }
+        val workout = WorkoutCoachEngine.synthesizeWorkoutFromPrompt(trimmed, _uiState.value.ftpWatts)
         startWorkout(workout)
     }
 
@@ -1873,21 +2282,20 @@ class RideViewModel(application: Application) : AndroidViewModel(application) {
             ftpWatts = _uiState.value.ftpWatts
         )
         if (success) {
-            _uiState.value = _uiState.value.copy(
-                statusBannerMessage = "Opened Google Calendar to schedule ${workout.name}"
-            )
+            _uiState.update {
+                it.copy(
+                    statusBannerMessage = "Opened Google Calendar to schedule ${workout.name}.",
+                    isStatusError = false
+                )
+            }
+        } else {
+            reportStatusError("No calendar app found to schedule workout.")
         }
     }
 
-    fun applyRemotePhysicsConstants(configMap: Map<String, String>) {
-        val updated = FirebaseConfig.applyRemoteConfig(configMap)
-        physics.constants = updated
-        _uiState.value = _uiState.value.copy(
-            statusBannerMessage = "Updated aerodynamics & rolling resistance over-the-air"
-        )
-    }
-
     override fun onCleared() {
+        clearActiveLocationListener()
+        customRouteJob?.cancel()
         tonePlayer.release()
         receiver.stop()
         super.onCleared()

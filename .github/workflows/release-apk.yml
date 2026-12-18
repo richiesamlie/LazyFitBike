@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-apk-publish
+  cancel-in-progress: false
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
@@ -23,35 +27,43 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
+      - name: Set up Node.js for spectator-web verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: spectator-web/package-lock.json
+
+      - name: Verify spectator-web
+        working-directory: spectator-web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npm run build
+
       - name: Prepare Signing Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          mkdir -p keystore
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "Decoding repository secret keystore..."
-            echo "$KEYSTORE_BASE64" | base64 --decode > keystore/lazyfitbike.jks
-          elif [ ! -f keystore/lazyfitbike.jks ]; then
-            echo "Generating default release signing keystore..."
-            keytool -genkeypair -v \
-              -keystore keystore/lazyfitbike.jks \
-              -alias lazyfitbike \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass lazyfitbike123 \
-              -keypass lazyfitbike123 \
-              -dname "CN=LazyFitBike, OU=Engineering, O=LazyFitBike, L=SanFrancisco, S=CA, C=US"
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "ERROR: Missing signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
           fi
+          mkdir -p keystore
+          echo "$KEYSTORE_BASE64" | base64 --decode > keystore/lazyfitbike.jks
 
       - name: Build Minified Release Phone and Galaxy Watch 4 APKs
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'lazyfitbike123' }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'lazyfitbike' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'lazyfitbike123' }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :wear:testDebugUnitTest :app:assembleRelease :wear:assembleRelease
+          ./gradlew :app:testDebugUnitTest :wear:testDebugUnitTest :app:lintDebug :wear:lintDebug :app:assembleRelease :wear:assembleRelease
           cp app/build/outputs/apk/release/app-release.apk LazyFitBike-phone.apk
           cp wear/build/outputs/apk/release/wear-release.apk LazyFitBike-watch.apk
 

@@ -17,7 +17,9 @@ import kotlin.math.sqrt
 class CadenceEstimator {
     private data class Sample(
         val omegaMag: Float,
-        val dominantAxis: Float,
+        val wx: Float,
+        val wy: Float,
+        val wz: Float,
         val timestampNs: Long
     )
 
@@ -38,19 +40,22 @@ class CadenceEstimator {
 
     @Synchronized
     fun onGyroSample(wx: Float, wy: Float, wz: Float, timestampNs: Long): Float {
-        if (lastSampleNs > 0L && (timestampNs - lastSampleNs > TIMEOUT_NS || timestampNs < lastSampleNs)) {
-            samples.clear()
-            smoothedRpm = 0f
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) {
+            return smoothedRpm
+        }
+        if (lastSampleNs > 0L) {
+            if (timestampNs < lastSampleNs) {
+                return smoothedRpm
+            }
+            if (timestampNs - lastSampleNs > TIMEOUT_NS) {
+                samples.clear()
+                smoothedRpm = 0f
+            }
         }
         lastSampleNs = timestampNs
 
         val omega = sqrt(wx * wx + wy * wy + wz * wz)
-        val dom = when {
-            abs(wz) >= abs(wx) && abs(wz) >= abs(wy) -> wz
-            abs(wx) >= abs(wy) -> wx
-            else -> wy
-        }
-        samples.addLast(Sample(omega, dom, timestampNs))
+        samples.addLast(Sample(omega, wx, wy, wz, timestampNs))
 
         val cutoffNs = timestampNs - WINDOW_NS
         while (samples.isNotEmpty() && samples.first().timestampNs < cutoffNs) {
@@ -61,14 +66,21 @@ class CadenceEstimator {
             return smoothedRpm
         }
 
-        // Check recent 1.5s window for deadband gate so stopping feet drops RPM to 0
+        // Check recent 1.5s window for deadband gate and select a consistent dominant axis across the rolling window
         val recentCutoffNs = timestampNs - 1_500_000_000L
         var recentSum = 0f
         var recentCount = 0
         var activeAboveDeadband = 0
         var totalSum = 0f
-        for (s in samples) {
+        var absXSum = 0f
+        var absYSum = 0f
+        var absZSum = 0f
+        for (i in 0 until samples.size) {
+            val s = samples[i]
             totalSum += s.omegaMag
+            absXSum += abs(s.wx)
+            absYSum += abs(s.wy)
+            absZSum += abs(s.wz)
             if (s.timestampNs >= recentCutoffNs) {
                 recentSum += s.omegaMag
                 recentCount++
@@ -89,7 +101,12 @@ class CadenceEstimator {
             .toFloat()
             .coerceIn(0f, 160f)
 
-        val cycleRpm = estimateCycleRpm()
+        val domAxis = when {
+            absZSum >= absXSum && absZSum >= absYSum -> 2
+            absXSum >= absYSum -> 0
+            else -> 1
+        }
+        val cycleRpm = estimateCycleRpm(domAxis)
         val rawRpm = if (cycleRpm > 35f) {
             max(omegaRpm, cycleRpm * 0.75f + omegaRpm * 0.25f).coerceIn(0f, 160f)
         } else {
@@ -104,45 +121,49 @@ class CadenceEstimator {
         return smoothedRpm
     }
 
-    private fun estimateCycleRpm(): Float {
+    private fun estimateCycleRpm(domAxis: Int): Float {
         if (samples.size < 8) return 0f
-        val list = samples.toList()
 
-        val crossingTimestamps = ArrayList<Long>()
+        var prevCrossingNs = 0L
+        var intervalSumNs = 0L
+        var validIntervals = 0
         var armedNegative = false
-        for (i in list.indices) {
-            val v = list[i].dominantAxis
+        for (i in 0 until samples.size) {
+            val s = samples[i]
+            val v = when (domAxis) {
+                0 -> s.wx
+                1 -> s.wy
+                else -> s.wz
+            }
             if (v <= -0.25f) {
                 armedNegative = true
             } else if (armedNegative && v >= 0.25f) {
                 armedNegative = false
-                val ts = list[i].timestampNs
-                if (crossingTimestamps.isEmpty() || ts - crossingTimestamps.last() >= MIN_CYCLE_NS) {
-                    crossingTimestamps.add(ts)
+                val ts = s.timestampNs
+                if (prevCrossingNs == 0L) {
+                    prevCrossingNs = ts
+                } else {
+                    val dtNs = ts - prevCrossingNs
+                    if (dtNs >= MIN_CYCLE_NS) {
+                        if (dtNs <= MAX_CYCLE_NS) {
+                            intervalSumNs += dtNs
+                            validIntervals++
+                        }
+                        prevCrossingNs = ts
+                    }
                 }
             }
         }
-        if (crossingTimestamps.size >= 2) {
-            var intervalSumNs = 0L
-            var validIntervals = 0
-            for (i in 1 until crossingTimestamps.size) {
-                val dtNs = crossingTimestamps[i] - crossingTimestamps[i - 1]
-                if (dtNs in MIN_CYCLE_NS..MAX_CYCLE_NS) {
-                    intervalSumNs += dtNs
-                    validIntervals++
-                }
-            }
-            if (validIntervals >= 1) {
-                val meanPeriodSec = (intervalSumNs.toDouble() / validIntervals) / 1_000_000_000.0
-                return (60.0 / meanPeriodSec).toFloat().coerceIn(35f, 160f)
-            }
+        if (validIntervals >= 1) {
+            val meanPeriodSec = (intervalSumNs.toDouble() / validIntervals) / 1_000_000_000.0
+            return (60.0 / meanPeriodSec).toFloat().coerceIn(35f, 160f)
         }
         return 0f
     }
 
     @Synchronized
     fun getCurrentRpm(nowNs: Long): Float {
-        if (lastSampleNs == 0L || nowNs - lastSampleNs > TIMEOUT_NS) {
+        if (lastSampleNs == 0L || (nowNs >= lastSampleNs && nowNs - lastSampleNs > TIMEOUT_NS)) {
             smoothedRpm = 0f
             samples.clear()
             return 0f

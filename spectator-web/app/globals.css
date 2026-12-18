@@ -315,7 +315,6 @@ input:focus-visible {
   border-radius: 12px;
   background-color: var(--ink);
   border: 1px solid var(--ink-line);
-  border-left: 4px solid var(--lime);
   display: flex;
   align-items: center;
   justify-content: space-between;

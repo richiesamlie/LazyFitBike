@@ -1,51 +1,20 @@
 import { getCache } from "@vercel/functions";
+import type {
+  SpectatorCheer,
+  SpectatorTelemetry,
+  TelemetryHistoryPoint,
+  TelemetryStoreState
+} from "./spectator-auth";
 
-export interface SpectatorTelemetry {
-  riderName: string;
-  timestampMs: number;
-  powerWatts: number;
-  heartRateBpm: number;
-  cadenceRpm: number;
-  speedKmh: number;
-  distanceKm: number;
-  slopeGradePercent: number;
-  normalizedPowerWatts: number;
-  powerZone: number;
-  hrZone: number;
-  caloriesKcal: number;
-  routeName: string;
-  lat: number;
-  lon: number;
-  elevationMeters: number;
-  workoutActive: boolean;
-  workoutName: string;
-  workoutStepName: string;
-  workoutTargetWatts: number;
-  workoutRemainingSec: number;
-  receivedAtMs?: number;
-}
+export type {
+  SpectatorCheer,
+  SpectatorTelemetry,
+  TelemetryHistoryPoint,
+  TelemetryStoreState
+};
 
-export interface TelemetryHistoryPoint {
-  time: number;
-  watts: number;
-  bpm: number;
-  speed: number;
-}
-
-export interface TelemetryStoreState {
-  latestTelemetry: SpectatorTelemetry | null;
-  history: TelemetryHistoryPoint[];
-}
-
-export interface SpectatorCheer {
-  id: string;
-  sender: string;
-  message: string;
-  timestamp: number;
-}
-
-const TELEMETRY_KEY = "telemetry:state";
-const CHEERS_KEY = "cheers:active";
+const TELEMETRY_KEY = "lazyfitbike:telemetry:state";
+const CHEERS_KEY = "lazyfitbike:cheers:active";
 const TELEMETRY_TTL_SECONDS = 3600;
 const CHEERS_TTL_SECONDS = 120;
 const MAX_HISTORY_POINTS = 300;
@@ -71,21 +40,81 @@ function getFallbackStore(): FallbackMemoryStore {
   return globalStore.__lazyfitSpectatorStore;
 }
 
-function getSpectatorCache() {
-  return getCache({ namespace: "lazyfitbike-spectator" });
+function getUpstashConfig(): { url: string; token: string } | null {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+async function upstashCommand<T>(
+  cfg: { url: string; token: string },
+  command: string[]
+): Promise<T> {
+  const res = await fetch(cfg.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(command),
+    cache: "no-store"
+  });
+  if (!res.ok) {
+    throw new Error(`Upstash HTTP ${res.status}`);
+  }
+  const json = (await res.json()) as { result?: T; error?: string };
+  if (json.error) {
+    throw new Error(`Upstash error: ${json.error}`);
+  }
+  return (json.result ?? null) as T;
+}
+
+async function backendGet<T>(key: string): Promise<{ ok: true; value: T | null } | { ok: false }> {
+  const upstash = getUpstashConfig();
+  if (upstash) {
+    try {
+      const raw = await upstashCommand<string | null>(upstash, ["GET", key]);
+      if (!raw) return { ok: true, value: null };
+      return { ok: true, value: JSON.parse(raw) as T };
+    } catch (err) {
+      console.error("Failed to read from Upstash Redis:", err);
+      return { ok: false };
+    }
+  }
+
+  try {
+    const cached = (await getCache({ namespace: "lazyfitbike-spectator" }).get(key)) as T | null;
+    return { ok: true, value: cached ?? null };
+  } catch (err) {
+    console.error("Failed to read from Vercel Runtime Cache:", err);
+    return { ok: false };
+  }
+}
+
+async function backendSet(key: string, value: unknown, ttlSeconds: number, name: string): Promise<void> {
+  const upstash = getUpstashConfig();
+  if (upstash) {
+    await upstashCommand(upstash, ["SET", key, JSON.stringify(value), "EX", String(ttlSeconds)]);
+    return;
+  }
+
+  await getCache({ namespace: "lazyfitbike-spectator" }).set(key, value, {
+    ttl: ttlSeconds,
+    name
+  });
 }
 
 export async function readTelemetryState(): Promise<TelemetryStoreState> {
-  try {
-    const cached = (await getSpectatorCache().get(TELEMETRY_KEY)) as TelemetryStoreState | null;
-    if (cached && typeof cached === "object") {
+  const result = await backendGet<TelemetryStoreState>(TELEMETRY_KEY);
+  if (result.ok) {
+    if (result.value && typeof result.value === "object") {
       return {
-        latestTelemetry: cached.latestTelemetry ?? null,
-        history: Array.isArray(cached.history) ? cached.history : []
+        latestTelemetry: result.value.latestTelemetry ?? null,
+        history: Array.isArray(result.value.history) ? result.value.history : []
       };
     }
-  } catch (err) {
-    console.error("Failed to read telemetry from Vercel Runtime Cache:", err);
+    return { latestTelemetry: null, history: [] };
   }
 
   return getFallbackStore().telemetryState ?? { latestTelemetry: null, history: [] };
@@ -102,7 +131,8 @@ export async function writeTelemetrySample(
       time: nowMs,
       watts: Number.isFinite(packet.powerWatts) ? packet.powerWatts : 0,
       bpm: Number.isFinite(packet.heartRateBpm) ? packet.heartRateBpm : 0,
-      speed: Number.isFinite(packet.speedKmh) ? packet.speedKmh : 0
+      speed: Number.isFinite(packet.speedKmh) ? packet.speedKmh : 0,
+      ele: Number.isFinite(packet.elevationMeters) ? packet.elevationMeters : 0
     }
   ].slice(-MAX_HISTORY_POINTS);
 
@@ -117,29 +147,19 @@ export async function writeTelemetrySample(
   getFallbackStore().telemetryState = nextState;
 
   try {
-    await getSpectatorCache().set(TELEMETRY_KEY, nextState, {
-      ttl: TELEMETRY_TTL_SECONDS,
-      name: "telemetry-state"
-    });
+    await backendSet(TELEMETRY_KEY, nextState, TELEMETRY_TTL_SECONDS, "telemetry-state");
   } catch (err) {
-    console.error("Failed to write telemetry to Vercel Runtime Cache:", err);
+    console.error("Failed to write telemetry to cache backend:", err);
   }
 
   return nextState;
 }
 
 export async function readRecentCheers(nowMs: number): Promise<SpectatorCheer[]> {
-  let cheers: SpectatorCheer[] | null = null;
-  try {
-    const cached = await getSpectatorCache().get(CHEERS_KEY);
-    if (Array.isArray(cached)) {
-      cheers = cached as SpectatorCheer[];
-    }
-  } catch (err) {
-    console.error("Failed to read cheers from Vercel Runtime Cache:", err);
-  }
-
-  const source = cheers ?? getFallbackStore().cheers;
+  const result = await backendGet<SpectatorCheer[]>(CHEERS_KEY);
+  const source = result.ok
+    ? (Array.isArray(result.value) ? result.value : [])
+    : getFallbackStore().cheers;
   return source.filter((c) => nowMs - c.timestamp < CHEER_WINDOW_MS);
 }
 
@@ -149,12 +169,9 @@ export async function appendCheer(cheer: SpectatorCheer): Promise<SpectatorCheer
   getFallbackStore().cheers = nextCheers;
 
   try {
-    await getSpectatorCache().set(CHEERS_KEY, nextCheers, {
-      ttl: CHEERS_TTL_SECONDS,
-      name: "active-cheers"
-    });
+    await backendSet(CHEERS_KEY, nextCheers, CHEERS_TTL_SECONDS, "active-cheers");
   } catch (err) {
-    console.error("Failed to write cheers to Vercel Runtime Cache:", err);
+    console.error("Failed to write cheers to cache backend:", err);
   }
 
   return nextCheers;

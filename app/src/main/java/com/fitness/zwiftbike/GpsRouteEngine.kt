@@ -96,9 +96,9 @@ object GpsRouteEngine {
         val r = 6371000.0
         val dLat = Math.toRadians(lat2 - lat1)
         val dLon = Math.toRadians(lon2 - lon1)
-        val a = sin(dLat / 2.0) * sin(dLat / 2.0) +
+        val a = (sin(dLat / 2.0) * sin(dLat / 2.0) +
             cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-            sin(dLon / 2.0) * sin(dLon / 2.0)
+            sin(dLon / 2.0) * sin(dLon / 2.0)).coerceIn(0.0, 1.0)
         val c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a))
         return r * c
     }
@@ -208,12 +208,24 @@ object GpsRouteEngine {
         val total = max(1f, route.totalDistanceMeters)
         val wrappedDist = ((distanceMeters % total) + total) % total
 
+        var lo = 0
+        var hi = pts.size - 2
         var idx = 0
-        for (i in 0 until pts.size - 1) {
-            if (wrappedDist >= pts[i].cumulativeDistMeters && wrappedDist <= pts[i + 1].cumulativeDistMeters) {
-                idx = i
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val startD = pts[mid].cumulativeDistMeters
+            val endD = pts[mid + 1].cumulativeDistMeters
+            if (wrappedDist < startD) {
+                hi = mid - 1
+            } else if (wrappedDist > endD) {
+                lo = mid + 1
+            } else {
+                idx = mid
                 break
             }
+        }
+        if (lo > hi) {
+            idx = lo.coerceIn(0, pts.size - 2)
         }
 
         val w0 = pts[idx]
@@ -244,27 +256,71 @@ object GpsRouteEngine {
         )
     }
 
+    private const val MAX_GPX_INPUT_CHARS = 5_000_000
+    private const val MAX_GPX_POINTS = 50_000
+
     /**
      * Parses a standard GPX 1.1 XML string into a rideable GpsRoute.
+     * Supports lat/lon in any order, self-closing <trkpt .../> tags, and whitespace inside <ele>.
      */
     fun parseGpxRoute(gpxXml: String, customName: String = "Imported GPX Route"): GpsRoute? {
-        val trkptRegex = Regex(
-            """<trkpt[^>]*lat=["']([0-9.+\-]+)["'][^>]*lon=["']([0-9.+\-]+)["'][^>]*>(.*?)</trkpt>""",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-        )
-        val eleRegex = Regex("""<ele>([0-9.+\-]+)</ele>""", RegexOption.IGNORE_CASE)
+        if (gpxXml.isBlank() || gpxXml.length > MAX_GPX_INPUT_CHARS) return null
+
+        val latAttrRegex = Regex("""\blat\s*=\s*["']\s*([0-9.+\-]+)\s*["']""", RegexOption.IGNORE_CASE)
+        val lonAttrRegex = Regex("""\blon\s*=\s*["']\s*([0-9.+\-]+)\s*["']""", RegexOption.IGNORE_CASE)
+        val eleRegex = Regex("""<ele>\s*([0-9.+\-]+)\s*</ele>""", RegexOption.IGNORE_CASE)
         val nameRegex = Regex("""<name>([^<]+)</name>""", RegexOption.IGNORE_CASE)
 
-        val extractedName = nameRegex.find(gpxXml)?.groupValues?.getOrNull(1)?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: customName
+        val rawName = nameRegex.find(gpxXml)?.groupValues?.getOrNull(1)
+        val extractedName = (rawName ?: customName)
+            .replace(Regex("""[\r\n\t\u0000-\u001F\u007F]+"""), " ")
+            .trim()
+            .take(80)
+            .ifEmpty { customName }
 
         val rawPoints = ArrayList<Triple<Double, Double, Double>>()
-        for (match in trkptRegex.findAll(gpxXml)) {
-            val lat = match.groupValues[1].toDoubleOrNull() ?: continue
-            val lon = match.groupValues[2].toDoubleOrNull() ?: continue
-            val body = match.groupValues[3]
-            val ele = eleRegex.find(body)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 50.0
-            rawPoints.add(Triple(lat, lon, ele))
+        val lowerXml = gpxXml.lowercase(Locale.US)
+        var lastEle = 50.0
+        var cursor = 0
+        while (cursor < lowerXml.length && rawPoints.size < MAX_GPX_POINTS) {
+            val openIdx = lowerXml.indexOf("<trkpt", cursor)
+            if (openIdx < 0) break
+            val afterTag = openIdx + 6
+            if (afterTag < lowerXml.length && !lowerXml[afterTag].isWhitespace() && lowerXml[afterTag] != '>' && lowerXml[afterTag] != '/') {
+                cursor = afterTag
+                continue
+            }
+            val tagEnd = gpxXml.indexOf('>', afterTag)
+            if (tagEnd < 0) break
+            val isSelfClosing = tagEnd > afterTag && gpxXml[tagEnd - 1] == '/'
+            val openTagHeader = gpxXml.substring(openIdx, tagEnd + 1)
+
+            val lat = latAttrRegex.find(openTagHeader)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+            val lon = lonAttrRegex.find(openTagHeader)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+
+            var bodyEnd = tagEnd + 1
+            var ele = lastEle
+            if (!isSelfClosing) {
+                val closeIdx = lowerXml.indexOf("</trkpt>", tagEnd + 1)
+                if (closeIdx >= 0) {
+                    val body = gpxXml.substring(tagEnd + 1, closeIdx)
+                    val parsedEle = eleRegex.find(body)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                        ?.takeIf { it.isFinite() }
+                    if (parsedEle != null) {
+                        ele = parsedEle
+                        lastEle = parsedEle
+                    }
+                    bodyEnd = closeIdx + 8
+                }
+            }
+
+            if (lat != null && lon != null &&
+                lat.isFinite() && lon.isFinite() &&
+                lat in -90.0..90.0 && lon in -180.0..180.0
+            ) {
+                rawPoints.add(Triple(lat, lon, ele))
+            }
+            cursor = bodyEnd
         }
 
         if (rawPoints.size < 2) return null
@@ -288,34 +344,79 @@ object GpsRouteEngine {
         var lng = 0
 
         while (index < len) {
-            var b: Int
+            var b = 0
             var shift = 0
             var result = 0
-            do {
-                if (index >= len) break
+            var completeLat = false
+            while (index < len) {
                 b = encoded[index++].code - 63
-                result = result or ((b and 0x1f) shl shift)
+                if (shift < 32) {
+                    result = result or ((b and 0x1f) shl shift)
+                }
                 shift += 5
-            } while (b >= 0x20)
+                if (b < 0x20) {
+                    completeLat = true
+                    break
+                }
+            }
+            if (!completeLat) break
             val dlat = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
             lat += dlat
 
             shift = 0
             result = 0
-            do {
-                if (index >= len) break
+            var completeLng = false
+            while (index < len) {
                 b = encoded[index++].code - 63
-                result = result or ((b and 0x1f) shl shift)
+                if (shift < 32) {
+                    result = result or ((b and 0x1f) shl shift)
+                }
                 shift += 5
-            } while (b >= 0x20)
+                if (b < 0x20) {
+                    completeLng = true
+                    break
+                }
+            }
+            if (!completeLng) break
             val dlng = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
             lng += dlng
 
             val pLat = lat.toDouble() / 1E5
             val pLng = lng.toDouble() / 1E5
-            poly.add(Pair(pLat, pLng))
+            if (pLat.isFinite() && pLng.isFinite()) {
+                poly.add(Pair(pLat, pLng))
+            }
         }
         return poly
+    }
+
+    /**
+     * Encodes coordinates using Google Maps Encoded Polyline Algorithm Format for compact GET URLs.
+     */
+    fun encodePolyline(coords: List<Pair<Double, Double>>): String {
+        val sb = StringBuilder(coords.size * 6)
+        var prevLat = 0
+        var prevLon = 0
+
+        fun writeSignedValue(v: Int) {
+            var s = if (v < 0) (v shl 1).inv() else (v shl 1)
+            while (s >= 0x20) {
+                sb.append(((0x20 or (s and 0x1f)) + 63).toChar())
+                s = s ushr 5
+            }
+            sb.append((s + 63).toChar())
+        }
+
+        for ((lat, lon) in coords) {
+            if (!lat.isFinite() || !lon.isFinite()) continue
+            val latE5 = (lat * 1E5).roundToInt()
+            val lonE5 = (lon * 1E5).roundToInt()
+            writeSignedValue(latE5 - prevLat)
+            writeSignedValue(lonE5 - prevLon)
+            prevLat = latE5
+            prevLon = lonE5
+        }
+        return sb.toString()
     }
 
     /**
@@ -326,9 +427,10 @@ object GpsRouteEngine {
         coords: List<Pair<Double, Double>>,
         apiKey: String
     ): List<Triple<Double, Double, Double>>? = withContext(Dispatchers.IO) {
-        if (coords.size < 2 || apiKey.isBlank()) return@withContext null
+        val cleanKey = apiKey.trim()
+        if (coords.size < 2 || cleanKey.isEmpty()) return@withContext null
         runCatching {
-            // Up to 512 points allowed per Google Maps Elevation API request
+            // Up to 512 points allowed per Google Maps Elevation API request; use encoded polyline for compact URLs
             val sampledCoords = if (coords.size <= 450) {
                 coords
             } else {
@@ -336,9 +438,10 @@ object GpsRouteEngine {
                 (0 until 450).map { coords[(it * step).toInt().coerceIn(coords.indices)] } + listOf(coords.last())
             }
 
-            val pathParam = sampledCoords.joinToString("|") { String.format(Locale.US, "%.6f,%.6f", it.first, it.second) }
-            val encodedPath = URLEncoder.encode(pathParam, "UTF-8")
-            val urlStr = "$GOOGLE_ELEVATION_URL?path=$encodedPath&samples=${sampledCoords.size}&key=$apiKey&solution_id=$GMP_SOLUTION_ID"
+            val encodedPolyline = encodePolyline(sampledCoords)
+            val encodedPath = URLEncoder.encode("enc:$encodedPolyline", "UTF-8")
+            val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
+            val urlStr = "$GOOGLE_ELEVATION_URL?path=$encodedPath&samples=${sampledCoords.size}&key=$encodedKey&solution_id=$GMP_SOLUTION_ID"
 
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -466,12 +569,12 @@ object GpsRouteEngine {
         endLon: Double,
         customApiKey: String? = null
     ): GpsRoute? {
-        val apiKey = customApiKey ?: googleMapsApiKey
+        val apiKey = customApiKey?.takeIf { it.isNotBlank() } ?: googleMapsApiKey?.takeIf { it.isNotBlank() }
         if (!apiKey.isNullOrBlank()) {
             val googleRoute = fetchGoogleBicyclingRoute(startLat, startLon, endLat, endLon, apiKey)
             if (googleRoute != null) return googleRoute
         }
-        return fetchOsrmRoute(startLat, startLon, endLat, endLon)
+        return fetchOsrmRoute(startLat, startLon, endLat, endLon, customApiKey = apiKey)
     }
 
     /**
@@ -482,7 +585,8 @@ object GpsRouteEngine {
         startLat: Double,
         startLon: Double,
         endLat: Double,
-        endLon: Double
+        endLon: Double,
+        customApiKey: String? = null
     ): GpsRoute? = withContext(Dispatchers.IO) {
         runCatching {
             val urlStr = String.format(
@@ -499,8 +603,15 @@ object GpsRouteEngine {
                 readTimeout = 6000
                 setRequestProperty("User-Agent", "LazyFitBike-Android/${BuildConfig.VERSION_NAME}")
             }
-            if (conn.responseCode !in 200..299) return@withContext null
-            val responseText = conn.inputStream.bufferedReader().use { it.readText() }
+            val responseText = try {
+                if (conn.responseCode !in 200..299) {
+                    runCatching { conn.errorStream?.close() }
+                    return@withContext null
+                }
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
             val root = JSONObject(responseText)
             val routes = root.optJSONArray("routes") ?: return@withContext null
             if (routes.length() == 0) return@withContext null
@@ -513,7 +624,7 @@ object GpsRouteEngine {
                 coordsList.add(Pair(pt.getDouble(1), pt.getDouble(0))) // lat, lon
             }
 
-            val apiKey = googleMapsApiKey
+            val apiKey = customApiKey?.takeIf { it.isNotBlank() } ?: googleMapsApiKey?.takeIf { it.isNotBlank() }
             val realElevations = if (!apiKey.isNullOrBlank()) {
                 fetchGooglePathElevation(coordsList, apiKey)
             } else null

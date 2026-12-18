@@ -1,11 +1,13 @@
 package com.fitness.zwiftbike
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.DataOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -97,6 +99,13 @@ object StravaSyncManager {
         return sb.toString()
     }
 
+    private fun pruneOldCacheFiles(dir: File, maxKeep: Int = 10) {
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        if (files.size > maxKeep) {
+            files.drop(maxKeep).forEach { runCatching { it.delete() } }
+        }
+    }
+
     /**
      * Writes the GPX 1.1 file to cache/rides and opens the Android Share Chooser
      * so the user can send it directly to Strava or save to Downloads.
@@ -106,29 +115,47 @@ object StravaSyncManager {
         routeName: String,
         trackPoints: List<RecordedTrackPoint>
     ): File {
+        val gpxFile = writeStravaGpxToCache(context, routeName, trackPoints)
+        launchShareGpxChooser(context, routeName, gpxFile)
+        return gpxFile
+    }
+
+    fun writeStravaGpxToCache(
+        context: Context,
+        routeName: String,
+        trackPoints: List<RecordedTrackPoint>
+    ): File {
         val gpxXml = buildStravaGpxXml(routeName, trackPoints)
         val ridesDir = File(context.cacheDir, "rides").apply { mkdirs() }
+        pruneOldCacheFiles(ridesDir, maxKeep = 9)
         val fileName = "lazyfitbike_strava_${System.currentTimeMillis()}.gpx"
         val gpxFile = File(ridesDir, fileName)
         gpxFile.writeText(gpxXml, Charsets.UTF_8)
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            gpxFile
-        )
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/gpx+xml"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Ride: $routeName")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(shareIntent, "Share GPX Ride to Strava").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(chooser)
         return gpxFile
+    }
+
+    fun launchShareGpxChooser(context: Context, routeName: String, gpxFile: File): Boolean {
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                gpxFile
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/gpx+xml"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Ride: $routeName")
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share GPX Ride to Strava").apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -151,6 +178,7 @@ object StravaSyncManager {
         val gpxBytes = buildStravaGpxXml(routeName, trackPoints).toByteArray(Charsets.UTF_8)
         val boundary = "----LazyFitBikeStravaBoundary${System.currentTimeMillis()}"
         val lineEnd = "\r\n"
+        val cleanTitle = routeName.replace(Regex("""[\r\n]+"""), " ").trim().take(120)
 
         runCatching {
             val url = URL("https://www.strava.com/api/v3/uploads")
@@ -165,36 +193,44 @@ object StravaSyncManager {
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
 
-            DataOutputStream(conn.outputStream).use { out ->
-                fun writeFormField(name: String, value: String) {
-                    out.writeBytes("--$boundary$lineEnd")
-                    out.writeBytes("Content-Disposition: form-data; name=\"$name\"$lineEnd$lineEnd")
-                    out.writeBytes("$value$lineEnd")
+            try {
+                BufferedOutputStream(conn.outputStream).use { out ->
+                    fun writeUtf8(str: String) {
+                        out.write(str.toByteArray(Charsets.UTF_8))
+                    }
+                    fun writeFormField(name: String, value: String) {
+                        val safeVal = value.replace(Regex("""[\r\n]+"""), " ").trim()
+                        writeUtf8("--$boundary$lineEnd")
+                        writeUtf8("Content-Disposition: form-data; name=\"$name\"$lineEnd$lineEnd")
+                        writeUtf8("$safeVal$lineEnd")
+                    }
+
+                    writeFormField("data_type", "gpx")
+                    writeFormField("activity_type", "ride")
+                    writeFormField("trainer", "0")
+                    writeFormField("name", "LazyFitBike: $cleanTitle")
+                    writeFormField("description", "Static bike ride recorded via LazyFitBike + Samsung Galaxy Watch 4")
+
+                    writeUtf8("--$boundary$lineEnd")
+                    writeUtf8("Content-Disposition: form-data; name=\"file\"; filename=\"lazyfitbike_ride.gpx\"$lineEnd")
+                    writeUtf8("Content-Type: application/gpx+xml$lineEnd$lineEnd")
+                    out.write(gpxBytes)
+                    writeUtf8(lineEnd)
+                    writeUtf8("--$boundary--$lineEnd")
+                    out.flush()
                 }
 
-                writeFormField("data_type", "gpx")
-                writeFormField("activity_type", "ride")
-                writeFormField("trainer", "0")
-                writeFormField("name", "LazyFitBike: $routeName")
-                writeFormField("description", "Static bike ride recorded via LazyFitBike + Samsung Galaxy Watch 4")
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
-                out.writeBytes("--$boundary$lineEnd")
-                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"lazyfitbike_ride.gpx\"$lineEnd")
-                out.writeBytes("Content-Type: application/gpx+xml$lineEnd$lineEnd")
-                out.write(gpxBytes)
-                out.writeBytes(lineEnd)
-                out.writeBytes("--$boundary--$lineEnd")
-                out.flush()
-            }
-
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
-
-            if (code in 200..299) {
-                "Uploaded to Strava successfully (HTTP $code). Check your Strava feed!"
-            } else {
-                "Strava API returned HTTP $code: ${body.take(140)}"
+                if (code in 200..299) {
+                    "Uploaded to Strava successfully (HTTP $code). Check your Strava feed."
+                } else {
+                    "Strava API returned HTTP $code: ${body.take(140)}"
+                }
+            } finally {
+                conn.disconnect()
             }
         }.getOrElse { err ->
             "Network error uploading to Strava: ${err.message ?: "Unknown error"}"

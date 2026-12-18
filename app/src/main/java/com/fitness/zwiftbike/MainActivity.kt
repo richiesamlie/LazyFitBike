@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -21,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,11 +40,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -49,6 +53,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,23 +72,34 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
@@ -91,6 +107,24 @@ import kotlin.math.pow
 import kotlin.math.tan
 
 class MainActivity : ComponentActivity() {
+    private fun readBoundedText(uri: android.net.Uri, maxBytes: Int): String? {
+        return contentResolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds ${maxBytes / (1024 * 1024)} MB limit")
+                }
+                out.write(buf, 0, read)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -104,11 +138,22 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.GetContent()
             ) { uri ->
                 if (uri != null) {
-                    runCatching {
-                        val xml = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        if (!xml.isNullOrBlank()) {
-                            rideViewModel.importGpxRouteXml(xml)
+                    lifecycleScope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching { readBoundedText(uri, 5 * 1024 * 1024) }
                         }
+                        result.fold(
+                            onSuccess = { xml ->
+                                if (!xml.isNullOrBlank()) {
+                                    rideViewModel.importGpxRouteXml(xml)
+                                } else {
+                                    rideViewModel.reportStatusError("Selected GPX file is empty")
+                                }
+                            },
+                            onFailure = { err ->
+                                rideViewModel.reportStatusError("GPX load failed: ${err.message ?: "unreadable file"}")
+                            }
+                        )
                     }
                 }
             }
@@ -117,11 +162,22 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.GetContent()
             ) { uri ->
                 if (uri != null) {
-                    runCatching {
-                        val xml = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        if (!xml.isNullOrBlank()) {
-                            rideViewModel.loadZwoFromXml(xml)
+                    lifecycleScope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching { readBoundedText(uri, 2 * 1024 * 1024) }
                         }
+                        result.fold(
+                            onSuccess = { xml ->
+                                if (!xml.isNullOrBlank()) {
+                                    rideViewModel.loadZwoFromXml(xml)
+                                } else {
+                                    rideViewModel.reportStatusError("Selected ZWO file is empty")
+                                }
+                            },
+                            onFailure = { err ->
+                                rideViewModel.reportStatusError("ZWO load failed: ${err.message ?: "unreadable file"}")
+                            }
+                        )
                     }
                 }
             }
@@ -133,17 +189,16 @@ class MainActivity : ComponentActivity() {
                     permissions[android.Manifest.permission.ACCESS_COARSE_LOCATION] == true
                 if (granted) {
                     rideViewModel.centerMapOnMyLocation(context)
+                } else {
+                    rideViewModel.reportStatusError("Location permission denied")
                 }
             }
 
             val workoutSummary by rideViewModel.workoutSummary.collectAsState()
 
-            BackHandler {
-                rideViewModel.handleBackPress()
-            }
-
             LazyFitBikeCockpitScreen(
                 state = state,
+                onBackPressed = rideViewModel::handleBackPress,
                 onToggleSensorMode = rideViewModel::toggleSensorMode,
                 onChangeGear = rideViewModel::changeGear,
                 onCycleCamera = rideViewModel::cycleCameraMode,
@@ -213,9 +268,18 @@ private class MapJsBridge(
     private val onLocateRequested: () -> Unit
 ) {
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var lastRequestMs: Long = 0L
 
     @JavascriptInterface
     fun onMapRouteRequested(startLat: Double, startLon: Double, endLat: Double, endLon: Double) {
+        if (!startLat.isFinite() || !startLon.isFinite() || !endLat.isFinite() || !endLon.isFinite()) return
+        if (startLat !in -85.0511..85.0511 || endLat !in -85.0511..85.0511) return
+        if (startLon !in -180.0..180.0 || endLon !in -180.0..180.0) return
+        if (GpsRouteEngine.haversineMeters(startLat, startLon, endLat, endLon) < 5.0) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastRequestMs < 500L) return
+        lastRequestMs = nowMs
+
         mainHandler.post {
             onRouteRequested(startLat, startLon, endLat, endLon)
         }
@@ -232,30 +296,47 @@ private class MapJsBridge(
 private object OsmTileProxy {
     private const val USER_AGENT = "LazyFitBike/${BuildConfig.VERSION_NAME} (https://github.com/richiesamlie/LazyFitBike)"
     private const val REFERER = "https://github.com/richiesamlie/LazyFitBike"
-    private val tileUrlRegex = Regex("""/(\d+)/(\d+)/(\d+)\.png""")
+    private const val MAX_TILE_BYTES = 512 * 1024
+    private const val MAX_CACHE_FILES = 1500
+    private const val PRUNE_TO_FILES = 1000
+    private val tileUrlRegex = Regex("""/(\d{1,2})/(\d+)/(\d+)\.png(?:\?.*)?$""")
+    private val allowedHosts = setOf(
+        "a.tile-cyclosm.openstreetmap.fr",
+        "b.tile-cyclosm.openstreetmap.fr",
+        "c.tile-cyclosm.openstreetmap.fr",
+        "tile-cyclosm.openstreetmap.fr",
+        "a.tile.opentopomap.org",
+        "b.tile.opentopomap.org",
+        "c.tile.opentopomap.org",
+        "tile.opentopomap.org",
+        "tile.openstreetmap.org",
+        "a.tile.openstreetmap.org",
+        "b.tile.openstreetmap.org",
+        "c.tile.openstreetmap.org"
+    )
+    private val cacheLock = Any()
 
     fun lonToTileX(lon: Double, zoom: Int): Double {
         return ((lon + 180.0) / 360.0) * 2.0.pow(zoom.toDouble())
     }
 
     fun latToTileY(lat: Double, zoom: Int): Double {
-        val rad = lat * PI / 180.0
+        val clamped = lat.coerceIn(-85.05112878, 85.05112878)
+        val rad = clamped * PI / 180.0
         return ((1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0) * 2.0.pow(zoom.toDouble())
     }
 
     fun interceptIfTileRequest(context: Context, request: WebResourceRequest?): WebResourceResponse? {
-        val url = request?.url?.toString() ?: return null
-        if (!url.contains("tile-cyclosm.openstreetmap.fr") &&
-            !url.contains("tile.opentopomap.org") &&
-            !url.contains("tile.openstreetmap.org") &&
-            !url.contains("basemaps.cartocdn.com")
-        ) {
-            return null
-        }
-        val match = tileUrlRegex.find(url) ?: return null
+        val uri = request?.url ?: return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host !in allowedHosts) return null
+        val match = tileUrlRegex.find(uri.path ?: "") ?: return null
         val z = match.groupValues[1].toIntOrNull() ?: return null
         val x = match.groupValues[2].toIntOrNull() ?: return null
         val y = match.groupValues[3].toIntOrNull() ?: return null
+        if (z !in 0..19) return null
+        val maxIndex = (1 shl z) - 1
+        if (x !in 0..maxIndex || y !in 0..maxIndex) return null
 
         val bytes = fetchTileBytes(context, z, x, y) ?: return null
         return WebResourceResponse(
@@ -263,10 +344,7 @@ private object OsmTileProxy {
             null,
             200,
             "OK",
-            mapOf(
-                "Access-Control-Allow-Origin" to "*",
-                "Cache-Control" to "max-age=604800"
-            ),
+            mapOf("Cache-Control" to "max-age=604800"),
             ByteArrayInputStream(bytes)
         )
     }
@@ -275,7 +353,7 @@ private object OsmTileProxy {
         val cacheDir = File(context.cacheDir, "map_tiles_v3")
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val cacheFile = File(cacheDir, "${z}_${x}_${y}.png")
-        if (cacheFile.exists() && cacheFile.length() > 256L) {
+        if (cacheFile.exists() && cacheFile.length() in 257L..MAX_TILE_BYTES.toLong()) {
             runCatching { return cacheFile.readBytes() }
         }
 
@@ -294,19 +372,54 @@ private object OsmTileProxy {
                     setRequestProperty("Referer", REFERER)
                     setRequestProperty("Accept", "image/png,image/*;q=0.8,*/*;q=0.5")
                 }
-                if (conn.responseCode in 200..299 && conn.getHeaderField("x-blocked") == null) {
-                    conn.inputStream.use { it.readBytes() }.takeIf { it.size > 256 }
-                } else {
-                    null
+                try {
+                    if (conn.responseCode in 200..299 && conn.getHeaderField("x-blocked") == null) {
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        conn.inputStream.use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                total += read
+                                if (total > MAX_TILE_BYTES) return@use
+                                out.write(buf, 0, read)
+                            }
+                        }
+                        if (total in 257..MAX_TILE_BYTES) out.toByteArray() else null
+                    } else {
+                        null
+                    }
+                } finally {
+                    conn.disconnect()
                 }
             }.getOrNull()
 
             if (downloaded != null) {
-                runCatching { cacheFile.writeBytes(downloaded) }
+                writeTileToCache(cacheDir, cacheFile, downloaded)
                 return downloaded
             }
         }
         return null
+    }
+
+    private fun writeTileToCache(cacheDir: File, cacheFile: File, bytes: ByteArray) {
+        synchronized(cacheLock) {
+            runCatching {
+                val tmp = File(cacheDir, "${cacheFile.name}.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(cacheFile)) {
+                    cacheFile.writeBytes(bytes)
+                    tmp.delete()
+                }
+                val files = cacheDir.listFiles()?.filter { it.isFile && it.name.endsWith(".png") } ?: return
+                if (files.size > MAX_CACHE_FILES) {
+                    files.sortedBy { it.lastModified() }
+                        .take(files.size - PRUNE_TO_FILES)
+                        .forEach { it.delete() }
+                }
+            }
+        }
     }
 }
 
@@ -322,11 +435,10 @@ private val SignalRose = Color(0xFFFB7185)
 private val SignalEmerald = Color(0xFF34D399)
 private val SignalAmber = Color(0xFFFBBF24)
 
-private val Zone1Gray = Color(0xFF94A3B8)
 private val Zone2Blue = Color(0xFF38BDF8)
 private val Zone3Green = Color(0xFF34D399)
 private val Zone4Amber = Color(0xFFFBBF24)
-private val Zone5Red = Color(0xFFF43F5E)
+private val Zone5Red = Color(0xFFFB7185)
 
 private val TabularStyle = TextStyle(fontFeatureSettings = "tnum")
 
@@ -345,8 +457,56 @@ private fun lazyFitTextFieldColors() = OutlinedTextFieldDefaults.colors(
     cursorColor = AccentLime
 )
 
+internal fun escapeJsStringLiteral(value: String): String {
+    val sb = StringBuilder(value.length + 8)
+    for (ch in value) {
+        when (ch) {
+            '\\' -> sb.append("\\\\")
+            '\'' -> sb.append("\\'")
+            '"' -> sb.append("\\\"")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            '<' -> sb.append("\\u003C")
+            '>' -> sb.append("\\u003E")
+            '\u2028' -> sb.append("\\u2028")
+            '\u2029' -> sb.append("\\u2029")
+            else -> if (ch.code < 0x20) {
+                sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+            } else {
+                sb.append(ch)
+            }
+        }
+    }
+    return sb.toString()
+}
+
+internal fun formatWeightInput(kg: Float): String {
+    val rounded = (kg * 10f).toInt() / 10f
+    return if (abs(rounded - rounded.toInt()) < 0.05f) {
+        rounded.toInt().toString()
+    } else {
+        String.format(Locale.US, "%.1f", rounded)
+    }
+}
+
+internal fun filterDecimalInput(raw: String, maxChars: Int = 8): String {
+    val sb = StringBuilder(raw.length)
+    var seenDot = false
+    for (ch in raw) {
+        if (ch.isDigit()) {
+            sb.append(ch)
+        } else if (ch == '.' && !seenDot) {
+            seenDot = true
+            sb.append(ch)
+        }
+        if (sb.length >= maxChars) break
+    }
+    return sb.toString()
+}
+
 private fun pushRoutePolylineToWebView(view: WebView?, polylineJson: String) {
-    val escaped = polylineJson.replace("'", "\\'")
+    val escaped = escapeJsStringLiteral(polylineJson)
     view?.evaluateJavascript(
         "if(window.setRoutePolyline){window.setRoutePolyline('$escaped');}",
         null
@@ -356,13 +516,13 @@ private fun pushRoutePolylineToWebView(view: WebView?, polylineJson: String) {
 private fun pushRideStateToWebView(view: WebView?, state: RideUiState) {
     val jsCall = String.format(
         Locale.US,
-        "if(window.updateRideState){window.updateRideState(%.2f,%d,%d,%.2f,%.2f,'%s',%.6f,%.6f,%.3f,%b,%d,%.2f,%d,%d,%d,%d,'%s',%b,'%s',%.1f,%b);}",
+        "if(window.updateRideState){window.updateRideState(%.2f,%d,%d,%.2f,%.2f,'%s',%.6f,%.6f,%.3f,%b,%d,%.2f,%d,%d,%d,%d,'%s',%b,'%s',%.1f,%b,'%s');}",
         state.speedKmh,
         state.rpm,
         state.watts,
         state.slopeGradePercent,
         state.distanceMeters,
-        state.cameraMode,
+        escapeJsStringLiteral(state.cameraMode),
         state.currentLat,
         state.currentLon,
         state.currentCurvature,
@@ -373,31 +533,31 @@ private fun pushRideStateToWebView(view: WebView?, state: RideUiState) {
         state.powerZone,
         state.hrZone,
         state.elapsedSeconds,
-        state.activeRouteName.replace("'", "\\'"),
+        escapeJsStringLiteral(state.activeRouteName),
         state.isDrafting,
-        state.nearestBotLabel.replace("'", "\\'"),
+        escapeJsStringLiteral(state.nearestBotLabel),
         state.activeRouteDistanceMeters,
-        state.googleMapsApiKey.isNotBlank()
+        state.googleMapsApiKey.isNotBlank(),
+        escapeJsStringLiteral(state.connectionState.name)
     )
     view?.evaluateJavascript(jsCall, null)
+}
 
-    val escapedWorkoutName = state.workoutName.replace("'", "\\'")
-    val escapedStepName = state.workoutStepName.replace("'", "\\'")
-    val escapedPrompt = state.workoutPacingPrompt.replace("'", "\\'")
+private fun pushWorkoutHudToWebView(view: WebView?, state: RideUiState) {
     val workoutJs = String.format(
         Locale.US,
         "if(window.updateWorkoutHud){window.updateWorkoutHud(%b,'%s',%d,%d,%d,%d,%d,'%s',%.1f,%d,'%s',%d,%b);}",
         state.isWorkoutActive,
-        escapedWorkoutName,
+        escapeJsStringLiteral(state.workoutName),
         state.workoutTargetWatts,
         state.workoutTargetRpm,
         state.workoutStepRemainingSec,
         state.workoutStepIndex,
         state.workoutTotalSteps,
-        escapedStepName,
+        escapeJsStringLiteral(state.workoutStepName),
         state.workoutCompliancePercent,
         state.workoutEarnedStars,
-        escapedPrompt,
+        escapeJsStringLiteral(state.workoutPacingPrompt),
         state.workoutIntensityBiasPercent,
         state.isWorkoutPaused
     )
@@ -408,6 +568,7 @@ private fun pushRideStateToWebView(view: WebView?, state: RideUiState) {
 @Composable
 fun LazyFitBikeCockpitScreen(
     state: RideUiState,
+    onBackPressed: () -> Unit,
     onToggleSensorMode: () -> Unit,
     onChangeGear: (Int) -> Unit,
     onCycleCamera: () -> Unit,
@@ -422,7 +583,7 @@ fun LazyFitBikeCockpitScreen(
     onSetUpdateModalOpen: (Boolean) -> Unit,
     onSetProfileModalOpen: (Boolean) -> Unit,
     onSaveRiderProfile: (Float, Float, Int, Int, Int, Int) -> Unit,
-    onSetSpectatorUrl: (String) -> Unit = {},
+    onSetSpectatorUrl: (String, String) -> Unit = { _, _ -> },
     onSetGoogleMapsApiKey: (String) -> Unit = {},
     onCheckGithubUpdates: () -> Unit,
     onDownloadPhoneUpdate: () -> Unit,
@@ -432,7 +593,7 @@ fun LazyFitBikeCockpitScreen(
     onExportGoogleSheets: () -> Unit = {},
     onExportCanvaStory: () -> Unit = {},
     onBackupGoogleDrive: () -> Unit = {},
-    onUploadDirectToStrava: (String) -> Unit,
+    onUploadDirectToStrava: (String, () -> Unit) -> Unit,
     onSetWorkoutModalOpen: (Boolean) -> Unit,
     onSetWorkoutSummaryModalOpen: (Boolean) -> Unit,
     onStartWorkout: (Workout) -> Unit,
@@ -454,6 +615,36 @@ fun LazyFitBikeCockpitScreen(
     var aiWorkoutPrompt by remember { mutableStateOf("45 min sweet spot climbing session") }
     var isMenuExpanded by remember { mutableStateOf(false) }
     val latestState by rememberUpdatedState(state)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    BackHandler {
+        if (isMenuExpanded) {
+            isMenuExpanded = false
+        } else {
+            onBackPressed()
+        }
+    }
+
+    LaunchedEffect(state.isStravaModalOpen) {
+        if (!state.isStravaModalOpen) {
+            stravaAccessToken = ""
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, webViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            val view = webViewRef ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> view.onPause()
+                Lifecycle.Event.ON_RESUME -> view.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(state.activeRouteId, state.activeRoutePolylineJson) {
         pushRoutePolylineToWebView(webViewRef, state.activeRoutePolylineJson)
@@ -468,6 +659,16 @@ fun LazyFitBikeCockpitScreen(
                 state.mapCenterLon
             )
             webViewRef?.evaluateJavascript(js, null)
+        }
+    }
+
+    LaunchedEffect(state.mapRouteFailedTriggerId) {
+        if (state.mapRouteFailedTriggerId > 0L) {
+            val msg = escapeJsStringLiteral(state.mapRouteFailedMessage)
+            webViewRef?.evaluateJavascript(
+                "if(window.onMapRouteFailed){window.onMapRouteFailed('$msg');}",
+                null
+            )
         }
     }
 
@@ -493,6 +694,12 @@ fun LazyFitBikeCockpitScreen(
         state.nearestBotLabel,
         state.activeRouteDistanceMeters,
         state.googleMapsApiKey,
+        state.connectionState
+    ) {
+        pushRideStateToWebView(webViewRef, state)
+    }
+
+    LaunchedEffect(
         state.isWorkoutActive,
         state.workoutName,
         state.workoutTargetWatts,
@@ -507,7 +714,7 @@ fun LazyFitBikeCockpitScreen(
         state.workoutIntensityBiasPercent,
         state.isWorkoutPaused
     ) {
-        pushRideStateToWebView(webViewRef, state)
+        pushWorkoutHudToWebView(webViewRef, state)
     }
 
     Box(
@@ -519,36 +726,66 @@ fun LazyFitBikeCockpitScreen(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 val appCtx = context.applicationContext
+                val assetLoader = WebViewAssetLoader.Builder()
+                    .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(appCtx))
+                    .build()
                 WebView(context).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
+                    settings.domStorageEnabled = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.userAgentString = "LazyFitBike/${BuildConfig.VERSION_NAME} (https://github.com/richiesamlie/LazyFitBike)"
                     addJavascriptInterface(MapJsBridge(onRequestOsrmRoute, onLocateMeOnMap), "AndroidBridge")
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            return true
+                        }
+
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): WebResourceResponse? {
+                            val uri = request?.url ?: return null
+                            if (uri.host.equals("appassets.androidplatform.net", ignoreCase = true)) {
+                                return assetLoader.shouldInterceptRequest(uri)
+                            }
                             return OsmTileProxy.interceptIfTileRequest(appCtx, request)
-                                ?: super.shouldInterceptRequest(view, request)
+                                ?: WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    403,
+                                    "Forbidden",
+                                    emptyMap(),
+                                    ByteArrayInputStream(ByteArray(0))
+                                )
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             val current = latestState
                             pushRoutePolylineToWebView(view, current.activeRoutePolylineJson)
                             pushRideStateToWebView(view, current)
+                            pushWorkoutHudToWebView(view, current)
                         }
                     }
-                    loadUrl("file:///android_asset/world3d.html")
+                    loadUrl("https://appassets.androidplatform.net/assets/world3d.html")
                     webViewRef = this
                 }
             },
             update = { view ->
                 webViewRef = view
+            },
+            onRelease = { view ->
+                if (webViewRef === view) {
+                    webViewRef = null
+                }
+                view.stopLoading()
+                view.removeJavascriptInterface("AndroidBridge")
+                view.destroy()
             }
         )
 
@@ -559,10 +796,48 @@ fun LazyFitBikeCockpitScreen(
                 .padding(10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Spacer(modifier = Modifier.height(1.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val showConnectionPill = state.connectionState == ConnectionState.WAITING_FOR_WATCH ||
+                    state.connectionState == ConnectionState.SIGNAL_LOST
+                val hasStatusMsg = state.statusBannerMessage.isNotBlank()
+                if (showConnectionPill || hasStatusMsg) {
+                    val isErrorBanner = (hasStatusMsg && state.isStatusError) ||
+                        state.connectionState == ConnectionState.SIGNAL_LOST
+                    val pillText = if (hasStatusMsg) {
+                        state.statusBannerMessage
+                    } else if (state.connectionState == ConnectionState.SIGNAL_LOST) {
+                        "Watch signal lost"
+                    } else {
+                        "Waiting for watch"
+                    }
+                    val borderColor = if (isErrorBanner) SignalRose else SignalAmber
+                    Box(
+                        modifier = Modifier
+                            .background(BgCarbonHud, RoundedCornerShape(10.dp))
+                            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = pillText,
+                            color = TextPrimaryWhite,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.height(1.dp))
+                }
+            }
 
-            // CENTER MODALS (Map Modal, Strava Modal, or GitHub OTA Update Modal)
-            if (state.isMapModalOpen) {
+            // CENTER MODALS (Map Modal, Strava Modal, Profile Modal, Workout Modal, Update Modal, Exit Modal)
+            when {
+                state.isMapModalOpen -> {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -588,7 +863,7 @@ fun LazyFitBikeCockpitScreen(
                             )
                             Button(
                                 onClick = { onSetMapModalOpen(false) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
                                     contentColor = TextPrimaryWhite
@@ -608,7 +883,7 @@ fun LazyFitBikeCockpitScreen(
                                 onClick = onLocateMeOnMap,
                                 modifier = Modifier
                                     .weight(1.25f)
-                                    .heightIn(min = 46.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = AccentLime,
@@ -625,7 +900,7 @@ fun LazyFitBikeCockpitScreen(
                                 onClick = onOpenGpxPicker,
                                 modifier = Modifier
                                     .weight(0.75f)
-                                    .heightIn(min = 46.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -644,7 +919,7 @@ fun LazyFitBikeCockpitScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = state.statusBannerMessage,
-                                color = SignalEmerald,
+                                color = if (state.isStatusError) SignalRose else SignalEmerald,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -701,6 +976,7 @@ fun LazyFitBikeCockpitScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .padding(vertical = 3.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (isSelected) Color(0x28C8F04A) else BgControlDark)
@@ -774,10 +1050,15 @@ fun LazyFitBikeCockpitScreen(
                             },
                             placeholder = {
                                 Text(
-                                    text = "AIzaSy... (Leave blank for free OSRM)",
+                                    text = "AIzaSy... (Leave blank for OSRM)",
                                     fontSize = 10.sp
                                 )
                             },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false
+                            ),
                             singleLine = true,
                             colors = lazyFitTextFieldColors(),
                             modifier = Modifier.fillMaxWidth()
@@ -789,7 +1070,7 @@ fun LazyFitBikeCockpitScreen(
                             onClick = { onSetGoogleMapsApiKey(gmpKeyInput) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 40.dp),
+                                .heightIn(min = 48.dp),
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (hasGmpKey) SignalEmerald else BgControlDark,
@@ -797,33 +1078,31 @@ fun LazyFitBikeCockpitScreen(
                             )
                         ) {
                             Text(
-                                text = if (gmpKeyInput.isNotBlank()) "Activate Google Maps Routing" else "Use Free OSRM Routing",
+                                text = if (gmpKeyInput.isNotBlank()) "Activate Google Maps Routing" else "Use OSRM Routing",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
-
-                        if (state.statusBannerMessage.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = state.statusBannerMessage,
-                                color = SignalEmerald,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
                     }
                 }
-            } else if (state.isStravaModalOpen) {
+            }
+
+            state.isStravaModalOpen -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
                         modifier = Modifier
-                            .width(480.dp)
+                            .widthIn(max = 480.dp)
+                            .fillMaxWidth(0.92f)
                             .verticalScroll(rememberScrollState())
                     ) {
                         Row(
@@ -839,7 +1118,7 @@ fun LazyFitBikeCockpitScreen(
                             )
                             Button(
                                 onClick = { onSetStravaModalOpen(false) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
                                     contentColor = TextPrimaryWhite
@@ -912,6 +1191,11 @@ fun LazyFitBikeCockpitScreen(
                                     fontSize = 11.sp
                                 )
                             },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false
+                            ),
                             singleLine = true,
                             colors = lazyFitTextFieldColors(),
                             modifier = Modifier.fillMaxWidth()
@@ -920,7 +1204,12 @@ fun LazyFitBikeCockpitScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         Button(
-                            onClick = { onUploadDirectToStrava(stravaAccessToken) },
+                            onClick = {
+                                onUploadDirectToStrava(stravaAccessToken) {
+                                    stravaAccessToken = ""
+                                }
+                            },
+                            enabled = !state.isUploadingStrava && stravaAccessToken.isNotBlank(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
@@ -931,7 +1220,7 @@ fun LazyFitBikeCockpitScreen(
                             )
                         ) {
                             Text(
-                                text = "2. Direct Upload to Strava v3 API",
+                                text = if (state.isUploadingStrava) "Uploading to Strava..." else "2. Direct Upload to Strava v3 API",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -947,7 +1236,7 @@ fun LazyFitBikeCockpitScreen(
                                 onClick = onExportGoogleSheets,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 42.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = SignalEmerald,
@@ -960,7 +1249,7 @@ fun LazyFitBikeCockpitScreen(
                                 onClick = onExportCanvaStory,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 42.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = AccentForest,
@@ -973,7 +1262,7 @@ fun LazyFitBikeCockpitScreen(
                                 onClick = onBackupGoogleDrive,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 42.dp),
+                                    .heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -988,24 +1277,32 @@ fun LazyFitBikeCockpitScreen(
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = state.statusBannerMessage,
-                                color = SignalEmerald,
+                                color = if (state.isStatusError) SignalRose else SignalEmerald,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
                 }
-            } else if (state.isUpdateModalOpen) {
+            }
+
+            state.isUpdateModalOpen -> {
                 // GITHUB OTA SELF-UPDATE MODAL (Phone + Galaxy Watch 4)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
                         modifier = Modifier
-                            .width(480.dp)
+                            .widthIn(max = 480.dp)
+                            .fillMaxWidth(0.92f)
                             .verticalScroll(rememberScrollState())
                     ) {
                         Row(
@@ -1029,7 +1326,7 @@ fun LazyFitBikeCockpitScreen(
                             }
                             Button(
                                 onClick = { onSetUpdateModalOpen(false) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
                                     contentColor = TextPrimaryWhite
@@ -1080,10 +1377,13 @@ fun LazyFitBikeCockpitScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
+                        val updateMsgIsErr = state.updateStatusMessage.contains("Failed", ignoreCase = true) ||
+                            state.updateStatusMessage.contains("No ", ignoreCase = true) ||
+                            state.updateStatusMessage.contains("error", ignoreCase = true)
                         Text(
                             text = state.updateStatusMessage,
                             style = TabularStyle,
-                            color = SignalEmerald,
+                            color = if (updateMsgIsErr) SignalRose else SignalEmerald,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1096,6 +1396,7 @@ fun LazyFitBikeCockpitScreen(
                         ) {
                             Button(
                                 onClick = onCheckGithubUpdates,
+                                enabled = !state.isCheckingUpdates && !state.isDownloadingUpdate,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
@@ -1106,7 +1407,7 @@ fun LazyFitBikeCockpitScreen(
                                 )
                             ) {
                                 Text(
-                                    text = "Check GitHub",
+                                    text = if (state.isCheckingUpdates) "Checking..." else "Check GitHub",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -1116,6 +1417,7 @@ fun LazyFitBikeCockpitScreen(
                                 .equals(state.latestReleaseTag.removePrefix("v"), ignoreCase = true)
                             Button(
                                 onClick = onDownloadPhoneUpdate,
+                                enabled = !state.isDownloadingUpdate && !state.isCheckingUpdates,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp),
@@ -1137,6 +1439,7 @@ fun LazyFitBikeCockpitScreen(
 
                         Button(
                             onClick = onRelayWatchUpdate,
+                            enabled = !state.isDownloadingUpdate && !state.isCheckingUpdates,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
@@ -1157,6 +1460,7 @@ fun LazyFitBikeCockpitScreen(
 
                         Button(
                             onClick = onShareWatchApk,
+                            enabled = !state.isDownloadingUpdate && !state.isCheckingUpdates,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp),
@@ -1177,12 +1481,12 @@ fun LazyFitBikeCockpitScreen(
             }
 
             // RIDER PROFILE & 5-ZONE CALIBRATION MODAL
-            if (state.isProfileModalOpen) {
+            state.isProfileModalOpen -> {
                 var weightInput by remember(state.riderWeightKg) {
-                    mutableStateOf(state.riderWeightKg.toInt().toString())
+                    mutableStateOf(formatWeightInput(state.riderWeightKg))
                 }
                 var bikeWeightInput by remember(state.bikeWeightKg) {
-                    mutableStateOf(state.bikeWeightKg.toInt().toString())
+                    mutableStateOf(formatWeightInput(state.bikeWeightKg))
                 }
                 var ftpInput by remember(state.ftpWatts) {
                     mutableStateOf(state.ftpWatts.toString())
@@ -1199,14 +1503,25 @@ fun LazyFitBikeCockpitScreen(
                 var spectatorUrlInput by remember(state.spectatorEndpointUrl) {
                     mutableStateOf(state.spectatorEndpointUrl)
                 }
+                var spectatorTokenInput by remember(state.spectatorAuthToken) {
+                    mutableStateOf(state.spectatorAuthToken)
+                }
 
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
                         modifier = Modifier
                             .fillMaxWidth(0.92f)
+                            .fillMaxHeight(0.92f)
                             .verticalScroll(rememberScrollState()),
                         borderColor = AccentLime
                     ) {
@@ -1223,7 +1538,7 @@ fun LazyFitBikeCockpitScreen(
                             )
                             Button(
                                 onClick = { onSetProfileModalOpen(false) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -1242,7 +1557,7 @@ fun LazyFitBikeCockpitScreen(
                         ) {
                             OutlinedTextField(
                                 value = weightInput,
-                                onValueChange = { weightInput = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                onValueChange = { weightInput = filterDecimalInput(it) },
                                 label = { Text("Rider Weight (kg)", fontSize = 10.sp) },
                                 singleLine = true,
                                 colors = lazyFitTextFieldColors(),
@@ -1250,7 +1565,7 @@ fun LazyFitBikeCockpitScreen(
                             )
                             OutlinedTextField(
                                 value = bikeWeightInput,
-                                onValueChange = { bikeWeightInput = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                                onValueChange = { bikeWeightInput = filterDecimalInput(it) },
                                 label = { Text("Bike Weight (kg)", fontSize = 10.sp) },
                                 singleLine = true,
                                 colors = lazyFitTextFieldColors(),
@@ -1319,7 +1634,7 @@ fun LazyFitBikeCockpitScreen(
                                     val ageVal = ageInput.toIntOrNull() ?: 30
                                     maxHrInput = CyclingPhysics.estimateMaxHrFromAge(ageVal).toString()
                                 },
-                                modifier = Modifier.heightIn(min = 38.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -1333,7 +1648,7 @@ fun LazyFitBikeCockpitScreen(
                                     val wVal = weightInput.toFloatOrNull() ?: 70f
                                     ftpInput = CyclingPhysics.estimateFtpFromWeightAndLevel(wVal, "BEGINNER").toString()
                                 },
-                                modifier = Modifier.heightIn(min = 38.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -1347,7 +1662,7 @@ fun LazyFitBikeCockpitScreen(
                                     val wVal = weightInput.toFloatOrNull() ?: 70f
                                     ftpInput = CyclingPhysics.estimateFtpFromWeightAndLevel(wVal, "INTERMEDIATE").toString()
                                 },
-                                modifier = Modifier.heightIn(min = 38.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -1361,7 +1676,7 @@ fun LazyFitBikeCockpitScreen(
                                     val wVal = weightInput.toFloatOrNull() ?: 70f
                                     ftpInput = CyclingPhysics.estimateFtpFromWeightAndLevel(wVal, "ADVANCED").toString()
                                 },
-                                modifier = Modifier.heightIn(min = 38.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
@@ -1390,7 +1705,7 @@ fun LazyFitBikeCockpitScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             Button(
-                                onClick = { onSetSpectatorUrl(spectatorUrlInput) },
+                                onClick = { onSetSpectatorUrl(spectatorUrlInput, spectatorTokenInput) },
                                 modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -1402,6 +1717,23 @@ fun LazyFitBikeCockpitScreen(
                                 Text("Test", fontSize = 11.sp, fontWeight = FontWeight.Black)
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        OutlinedTextField(
+                            value = spectatorTokenInput,
+                            onValueChange = { spectatorTokenInput = it.trim() },
+                            label = { Text("Optional: Spectator Write Token (Bearer)", fontSize = 10.sp) },
+                            placeholder = { Text("Leave blank if SPECTATOR_WRITE_TOKEN is unset", fontSize = 10.sp) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false
+                            ),
+                            singleLine = true,
+                            colors = lazyFitTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
 
                         val resolvedPreview = TelemetryBroadcaster.normalizeEndpointUrl(spectatorUrlInput)
                         val showingSavedUrl = spectatorUrlInput.isNotBlank() && resolvedPreview == state.spectatorEndpointUrl
@@ -1444,14 +1776,14 @@ fun LazyFitBikeCockpitScreen(
                                     maxHrInput.toIntOrNull() ?: state.maxHr,
                                     ageInput.toIntOrNull() ?: state.riderAge
                                 )
-                                onSetSpectatorUrl(spectatorUrlInput)
+                                onSetSpectatorUrl(spectatorUrlInput, spectatorTokenInput)
                                 if (spectatorUrlInput.isBlank() || resolvedPreview.isNotBlank()) {
                                     onSetProfileModalOpen(false)
                                 }
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 46.dp),
+                                .heightIn(min = 48.dp),
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = AccentLime,
@@ -1469,15 +1801,22 @@ fun LazyFitBikeCockpitScreen(
             }
 
             // STRUCTURED WORKOUT PICKER MODAL
-            if (state.isWorkoutModalOpen) {
+            state.isWorkoutModalOpen -> {
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
                         modifier = Modifier
                             .fillMaxWidth(0.94f)
-                            .fillMaxHeight(0.85f),
+                            .fillMaxHeight(0.92f),
                         borderColor = AccentLime
                     ) {
                         Column(
@@ -1500,7 +1839,7 @@ fun LazyFitBikeCockpitScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = onOpenZwoPicker,
-                                        modifier = Modifier.heightIn(min = 36.dp),
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                         shape = RoundedCornerShape(8.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = AccentForest,
@@ -1511,7 +1850,7 @@ fun LazyFitBikeCockpitScreen(
                                     }
                                     Button(
                                         onClick = { onSetWorkoutModalOpen(false) },
-                                        modifier = Modifier.heightIn(min = 36.dp),
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                         shape = RoundedCornerShape(8.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = BgControlDark,
@@ -1594,7 +1933,7 @@ fun LazyFitBikeCockpitScreen(
                                     ) {
                                         Button(
                                             onClick = { onScheduleWorkoutInCalendar(w) },
-                                            modifier = Modifier.heightIn(min = 40.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp),
                                             shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = AccentForest,
@@ -1605,7 +1944,7 @@ fun LazyFitBikeCockpitScreen(
                                         }
                                         Button(
                                             onClick = { onStartWorkout(w) },
-                                            modifier = Modifier.heightIn(min = 40.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp),
                                             shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = AccentLime,
@@ -1618,7 +1957,7 @@ fun LazyFitBikeCockpitScreen(
                                 }
                             }
 
-                            // AI Workout Creator (Gemini Coach Integration)
+                            // Smart Rule-Based Workout Builder
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1631,7 +1970,7 @@ fun LazyFitBikeCockpitScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "AI WORKOUT CREATOR (GEMINI)",
+                                        text = "SMART WORKOUT BUILDER",
                                         color = AccentLime,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Black
@@ -1639,7 +1978,7 @@ fun LazyFitBikeCockpitScreen(
                                     OutlinedTextField(
                                         value = aiWorkoutPrompt,
                                         onValueChange = { aiWorkoutPrompt = it },
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                         textStyle = TextStyle(color = TextPrimaryWhite, fontSize = 11.sp),
                                         placeholder = { Text("e.g. 30 min VO2 max attack", fontSize = 11.sp, color = TextMutedZinc) },
                                         singleLine = true,
@@ -1648,7 +1987,8 @@ fun LazyFitBikeCockpitScreen(
                                 }
                                 Button(
                                     onClick = { onStartAiWorkout(aiWorkoutPrompt) },
-                                    modifier = Modifier.heightIn(min = 40.dp),
+                                    enabled = aiWorkoutPrompt.isNotBlank(),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     shape = RoundedCornerShape(6.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = AccentLime,
@@ -1664,20 +2004,27 @@ fun LazyFitBikeCockpitScreen(
             }
 
             // POST-WORKOUT SUMMARY ANALYTICS MODAL
-            if (state.isWorkoutSummaryModalOpen && workoutSummary != null) {
+            state.isWorkoutSummaryModalOpen && workoutSummary != null -> {
                 val sum = workoutSummary
                 val sumMins = sum.totalTimeSeconds / 60
                 val sumSecs = sum.totalTimeSeconds % 60
                 val durationStr = String.format(Locale.US, "%02d:%02d", sumMins, sumSecs)
 
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
                         modifier = Modifier
                             .fillMaxWidth(0.94f)
-                            .fillMaxHeight(0.88f)
+                            .fillMaxHeight(0.92f)
                             .verticalScroll(rememberScrollState()),
                         borderColor = SignalEmerald
                     ) {
@@ -1691,14 +2038,14 @@ fun LazyFitBikeCockpitScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "WORKOUT COMPLETE: ${sum.workoutName.uppercase()}",
+                                    text = "WORKOUT COMPLETE: ${sum.workoutName.uppercase(Locale.US)}",
                                     color = SignalEmerald,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Black
                                 )
                                 Button(
                                     onClick = { onSetWorkoutSummaryModalOpen(false) },
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = BgControlDark,
@@ -1736,6 +2083,7 @@ fun LazyFitBikeCockpitScreen(
                                     }
                                     Button(
                                         onClick = { onApplyNewFtp(sum.detectedFtpWatts) },
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                         shape = RoundedCornerShape(6.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = AccentLime,
@@ -1844,7 +2192,7 @@ fun LazyFitBikeCockpitScreen(
                                 ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text(
-                                            text = "AI COACH DEBRIEF (GEMINI SPORTS SCIENCE)",
+                                            text = "RIDE DEBRIEF (COGGAN METRICS)",
                                             color = AccentLime,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Black
@@ -1883,7 +2231,7 @@ fun LazyFitBikeCockpitScreen(
                                     onClick = onExportGoogleSheets,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 40.dp),
+                                        .heightIn(min = 48.dp),
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = SignalEmerald,
@@ -1896,7 +2244,7 @@ fun LazyFitBikeCockpitScreen(
                                     onClick = onExportCanvaStory,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 40.dp),
+                                        .heightIn(min = 48.dp),
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = AccentForest,
@@ -1909,7 +2257,7 @@ fun LazyFitBikeCockpitScreen(
                                     onClick = onBackupGoogleDrive,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 40.dp),
+                                        .heightIn(min = 48.dp),
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = BgControlDark,
@@ -1925,15 +2273,22 @@ fun LazyFitBikeCockpitScreen(
             }
 
             // EXIT CONFIRMATION MODAL
-            if (state.isExitConfirmModalOpen) {
+            state.isExitConfirmModalOpen -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .background(Color(0x88000000), RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {},
                     contentAlignment = Alignment.Center
                 ) {
                     HudPod(
-                        modifier = Modifier.width(420.dp),
+                        modifier = Modifier
+                            .widthIn(max = 420.dp)
+                            .fillMaxWidth(0.9f),
                         borderColor = SignalRose
                     ) {
                         Text(
@@ -2001,6 +2356,7 @@ fun LazyFitBikeCockpitScreen(
                     }
                 }
             }
+            }
 
             // IN-RIDE WORKOUT QUICK CONTROLS BAR (Active during workout)
             if (state.isWorkoutActive) {
@@ -2054,13 +2410,13 @@ fun LazyFitBikeCockpitScreen(
                             Text("Bias:", color = TextMutedZinc, fontSize = 11.sp)
                             Button(
                                 onClick = { onAdjustWorkoutIntensity(-5) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(6.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
                                     contentColor = TextPrimaryWhite
                                 ),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text("-5%", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
@@ -2073,13 +2429,13 @@ fun LazyFitBikeCockpitScreen(
                             )
                             Button(
                                 onClick = { onAdjustWorkoutIntensity(5) },
-                                modifier = Modifier.heightIn(min = 36.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 shape = RoundedCornerShape(6.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = BgControlDark,
                                     contentColor = TextPrimaryWhite
                                 ),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text("+5%", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
@@ -2087,7 +2443,7 @@ fun LazyFitBikeCockpitScreen(
 
                         Button(
                             onClick = onStopWorkout,
-                            modifier = Modifier.heightIn(min = 44.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color(0xFF7F1D1D),

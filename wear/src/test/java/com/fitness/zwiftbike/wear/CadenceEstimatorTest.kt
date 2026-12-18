@@ -80,4 +80,25 @@ class CadenceEstimatorTest {
         }
         assertTrue("Expected cycle-fused RPM >= 60 for 80 RPM stiff-ankle pedaling, got $lastRpm", lastRpm in 60f..85f)
     }
+
+    @Test
+    fun ignoresNonFiniteAndOutOfOrderSamples() {
+        val estimator = CadenceEstimator()
+        val omega = ((2.0 * PI * 85.0 * 0.85) / 60.0).toFloat()
+        var ts = 2_000_000_000L
+        repeat(25) {
+            estimator.onGyroSample(0f, omega, 0f, ts)
+            ts += 50_000_000L
+        }
+        val validRpm = estimator.getCurrentRpm(ts)
+        assertTrue(validRpm > 70f)
+
+        // NaN sample must not poison state
+        val afterNaN = estimator.onGyroSample(Float.NaN, 0f, 0f, ts + 50_000_000L)
+        assertEquals(validRpm, afterNaN, 0.01f)
+
+        // Out-of-order past timestamp must not wipe accumulated cadence
+        val afterOutOfOrder = estimator.onGyroSample(0f, omega, 0f, ts - 200_000_000L)
+        assertEquals(validRpm, afterOutOfOrder, 0.01f)
+    }
 }

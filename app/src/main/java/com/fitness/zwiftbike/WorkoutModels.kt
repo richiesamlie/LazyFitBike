@@ -42,7 +42,8 @@ data class Workout(
     val description: String,
     val category: WorkoutType,
     val steps: List<WorkoutStep>,
-    val totalDurationSeconds: Int = steps.sumOf { it.durationSeconds }
+    val totalDurationSeconds: Int = steps.sumOf { it.durationSeconds.toLong() }
+        .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 )
 
 /**

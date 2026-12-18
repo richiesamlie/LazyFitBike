@@ -26,6 +26,14 @@ interface Telemetry {
   workoutRemainingSec: number;
 }
 
+interface HistoryPoint {
+  time: number;
+  watts: number;
+  bpm: number;
+  speed: number;
+  ele: number;
+}
+
 const ZONE_COLORS: Record<number, string> = {
   1: "#94A3B8",
   2: "#38BDF8",
@@ -44,12 +52,22 @@ const ZONE_NAMES: Record<number, string> = {
 
 export default function SpectatorPage() {
   const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [isLive, setIsLive] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [cheerNotice, setCheerNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cheerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cheerTimeoutRef.current) {
+        clearTimeout(cheerTimeoutRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -67,6 +85,10 @@ export default function SpectatorPage() {
         setIsLive(Boolean(data.live));
         if (data.telemetry) {
           setTelemetry(data.telemetry);
+          setHistory(Array.isArray(data.history) ? data.history : []);
+        } else {
+          setTelemetry(null);
+          setHistory([]);
         }
       } catch {
         if (!active) return;
@@ -89,22 +111,26 @@ export default function SpectatorPage() {
     setIsLoading(false);
     setFetchError(null);
     setIsLive(true);
+    setHistory([]);
 
     let sec = 0;
     const emitDemoSample = () => {
       sec++;
+      const now = Date.now();
       const baseWatts = 225 + Math.sin(sec * 0.2) * 42;
       const baseBpm = 148 + Math.sin(sec * 0.1) * 12;
       const baseRpm = 88 + Math.cos(sec * 0.3) * 5;
       const grade = 2.4 + Math.sin(sec * 0.05) * 3.2;
+      const ele = 1140 + Math.sin(sec * 0.1) * 38;
+      const speedKmh = 34.4 + (baseWatts - 200) * 0.06;
 
       setTelemetry({
         riderName: "LazyFit Cyclist (Simulated)",
-        timestampMs: Date.now(),
+        timestampMs: now,
         powerWatts: Math.round(baseWatts),
         heartRateBpm: Math.round(baseBpm),
         cadenceRpm: Math.round(baseRpm),
-        speedKmh: 34.4 + (baseWatts - 200) * 0.06,
+        speedKmh,
         distanceKm: 6.2 + sec * 0.0095,
         slopeGradePercent: parseFloat(grade.toFixed(1)),
         normalizedPowerWatts: 234,
@@ -114,13 +140,26 @@ export default function SpectatorPage() {
         routeName: "Kintamani Bali Climb",
         lat: -8.282,
         lon: 115.367,
-        elevationMeters: 1140 + Math.sin(sec * 0.1) * 38,
+        elevationMeters: ele,
         workoutActive: true,
         workoutName: "Sweet Spot 2x20",
         workoutStepName: "Sweet Spot Block 1",
         workoutTargetWatts: 235,
         workoutRemainingSec: Math.max(0, 600 - sec)
       });
+
+      setHistory((prev) =>
+        [
+          ...prev,
+          {
+            time: now,
+            watts: Math.round(baseWatts),
+            bpm: Math.round(baseBpm),
+            speed: speedKmh,
+            ele: Math.round(ele * 10) / 10
+          }
+        ].slice(-60)
+      );
     };
 
     emitDemoSample();
@@ -142,60 +181,104 @@ export default function SpectatorPage() {
     ctx.strokeStyle = "rgba(30, 51, 40, 0.7)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, h - 28);
-    ctx.lineTo(w, h - 28);
+    ctx.moveTo(0, h - 24);
+    ctx.lineTo(w, h - 24);
     ctx.stroke();
 
-    // Topographical profile curve
+    if (history.length < 2) {
+      ctx.fillStyle = "#A9BDB0";
+      ctx.font = "600 13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(
+        telemetry ? "Collecting live elevation and power samples..." : "Waiting for telemetry samples",
+        w / 2,
+        h / 2
+      );
+      return;
+    }
+
+    const eles = history.map((p) => p.ele);
+    const minEle = Math.min(...eles);
+    const maxEle = Math.max(...eles);
+    const useElevation = maxEle - minEle >= 1.0;
+
+    const values = useElevation ? eles : history.map((p) => p.watts);
+    const minVal = Math.min(...values);
+    const maxVal = Math.max(...values);
+    const span = Math.max(1, maxVal - minVal);
+
+    const padLeft = 18;
+    const padRight = 46;
+    const padTop = 30;
+    const padBottom = 34;
+    const plotW = w - padLeft - padRight;
+    const plotH = h - padTop - padBottom;
+
+    const coords = values.map((val, idx) => {
+      const x = padLeft + (idx / (values.length - 1)) * plotW;
+      const y = padTop + (1 - (val - minVal) / span) * plotH;
+      return { x, y };
+    });
+
     ctx.beginPath();
     ctx.strokeStyle = "#C8F04A";
     ctx.lineWidth = 3;
-    for (let x = 0; x <= w; x += 10) {
-      const ele = Math.sin(x * 0.018) * 26 + Math.cos(x * 0.007) * 18 + h * 0.52;
-      if (x === 0) ctx.moveTo(x, ele);
-      else ctx.lineTo(x, ele);
-    }
+    coords.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
     ctx.stroke();
 
-    // Forest gradient fill beneath elevation curve
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    const grad = ctx.createLinearGradient(0, padTop, 0, h - 24);
     grad.addColorStop(0, "rgba(200, 240, 74, 0.28)");
     grad.addColorStop(1, "rgba(31, 90, 58, 0.04)");
     ctx.fillStyle = grad;
-    ctx.lineTo(w, h);
-    ctx.lineTo(0, h);
+    ctx.lineTo(coords[coords.length - 1].x, h - 24);
+    ctx.lineTo(coords[0].x, h - 24);
     ctx.closePath();
     ctx.fill();
 
-    // Live rider beacon
-    const distRatio = telemetry ? (telemetry.distanceKm % 10) / 10 : 0.4;
-    const rx = Math.max(36, Math.min(w - 36, distRatio * w));
-    const ry = Math.sin(rx * 0.018) * 26 + Math.cos(rx * 0.007) * 18 + h * 0.52;
+    // Scale label
+    ctx.fillStyle = "#A9BDB0";
+    ctx.font = "600 11px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(
+      useElevation
+        ? `Elevation ${minVal.toFixed(0)}-${maxVal.toFixed(0)} m`
+        : `Power ${minVal.toFixed(0)}-${maxVal.toFixed(0)} W`,
+      padLeft,
+      18
+    );
 
+    const lastPt = coords[coords.length - 1];
     ctx.beginPath();
-    ctx.arc(rx, ry, 8, 0, Math.PI * 2);
+    ctx.arc(lastPt.x, lastPt.y, 7, 0, Math.PI * 2);
     ctx.fillStyle = "#34D399";
     ctx.fill();
     ctx.strokeStyle = "#0B1510";
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
-    // Rider wattage pill on chart
     const pillW = 68;
     const pillH = 22;
-    const pillY = Math.max(10, ry - 34);
+    const pillX = Math.max(8, Math.min(w - pillW - 8, lastPt.x - pillW / 2));
+    const pillY = Math.max(8, lastPt.y - 32);
     ctx.fillStyle = "#13221A";
-    ctx.fillRect(rx - pillW / 2, pillY, pillW, pillH);
+    ctx.fillRect(pillX, pillY, pillW, pillH);
     ctx.strokeStyle = "#C8F04A";
     ctx.lineWidth = 1.5;
-    ctx.strokeRect(rx - pillW / 2, pillY, pillW, pillH);
+    ctx.strokeRect(pillX, pillY, pillW, pillH);
     ctx.fillStyle = "#C8F04A";
     ctx.font = "bold 11px sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(`${telemetry?.powerWatts ?? 0} W`, rx, pillY + 15);
-  }, [telemetry]);
+    ctx.fillText(`${telemetry?.powerWatts ?? history[history.length - 1].watts} W`, pillX + pillW / 2, pillY + 15);
+  }, [telemetry, history]);
 
   const sendCheer = async (msg: string) => {
+    if (cheerTimeoutRef.current) {
+      clearTimeout(cheerTimeoutRef.current);
+      cheerTimeoutRef.current = null;
+    }
     try {
       const res = await fetch("/api/cheer", {
         method: "POST",
@@ -206,7 +289,10 @@ export default function SpectatorPage() {
         throw new Error(`HTTP ${res.status}`);
       }
       setCheerNotice({ text: `Sent cheer to rider: ${msg}`, isError: false });
-      setTimeout(() => setCheerNotice(null), 3000);
+      cheerTimeoutRef.current = setTimeout(() => {
+        cheerTimeoutRef.current = null;
+        setCheerNotice(null);
+      }, 3000);
     } catch {
       setCheerNotice({ text: "Could not deliver cheer. Verify /api/cheer is reachable.", isError: true });
     }
@@ -217,6 +303,7 @@ export default function SpectatorPage() {
       setDemoMode(false);
       setIsLive(false);
       setTelemetry(null);
+      setHistory([]);
     } else {
       setDemoMode(true);
     }

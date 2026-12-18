@@ -1,7 +1,8 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
-    alias(libs.plugins.kotlin.serialization)
 }
 
 android {
@@ -18,14 +19,30 @@ android {
         versionName = appVersionName
     }
 
-    val keystoreFile = file(System.getenv("KEYSTORE_FILE") ?: "../keystore/lazyfitbike.jks")
-    val keystorePass = System.getenv("KEYSTORE_PASSWORD") ?: "lazyfitbike123"
-    val keystoreAlias = System.getenv("KEY_ALIAS") ?: "lazyfitbike"
-    val keystoreKeyPass = System.getenv("KEY_PASSWORD") ?: "lazyfitbike123"
+    val keystoreProps = Properties().apply {
+        val propsFile = rootProject.file("keystore.properties")
+        if (propsFile.exists()) {
+            propsFile.inputStream().use { load(it) }
+        }
+    }
+    val keystorePath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+        ?: "../keystore/lazyfitbike.jks"
+    val keystoreFile = file(keystorePath)
+    val keystorePass = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    val keystoreAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    val keystoreKeyPass = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+    val hasReleaseSigning = keystoreFile.exists() &&
+        !keystorePass.isNullOrBlank() &&
+        !keystoreAlias.isNullOrBlank() &&
+        !keystoreKeyPass.isNullOrBlank()
 
     signingConfigs {
-        create("release") {
-            if (keystoreFile.exists()) {
+        if (hasReleaseSigning) {
+            create("release") {
                 storeFile = keystoreFile
                 storePassword = keystorePass
                 keyAlias = keystoreAlias
@@ -36,14 +53,14 @@ android {
 
     buildTypes {
         debug {
-            if (keystoreFile.exists()) {
+            if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (keystoreFile.exists()) {
+            if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -68,7 +85,6 @@ android {
 
     lint {
         disable += "InvalidFragmentVersionForActivityResult"
-        checkReleaseBuilds = false
     }
 }
 
@@ -84,6 +100,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.webkit)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
 

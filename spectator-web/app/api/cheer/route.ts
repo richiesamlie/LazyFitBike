@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { appendCheer, readRecentCheers, SpectatorCheer } from "@/lib/spectator-store";
+import {
+  MAX_BODY_BYTES,
+  sanitizeCheerPayload,
+  verifyWriteToken
+} from "@/lib/spectator-auth";
+import { appendCheer, readRecentCheers } from "@/lib/spectator-store";
 
 export const dynamic = "force-dynamic";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, User-Agent, X-LazyFit-Device"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, User-Agent, X-LazyFit-Device"
 };
 
 const NO_STORE_HEADERS = {
@@ -36,21 +41,30 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  if (!verifyWriteToken(req.headers.get("authorization"), process.env.SPECTATOR_CHEER_TOKEN)) {
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: CORS_HEADERS }
+    );
+  }
+
   try {
-    const body = (await req.json()) as { sender?: string; message?: string } | null;
-    if (!body || typeof body !== "object") {
+    const rawText = await req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
+      return NextResponse.json(
+        { error: "Payload too large" },
+        { status: 413, headers: CORS_HEADERS }
+      );
+    }
+
+    const body: unknown = JSON.parse(rawText);
+    const cheer = sanitizeCheerPayload(body, Date.now());
+    if (!cheer) {
       return NextResponse.json(
         { error: "Failed to send cheer" },
         { status: 400, headers: CORS_HEADERS }
       );
     }
-
-    const cheer: SpectatorCheer = {
-      id: Math.random().toString(36).substring(2, 9),
-      sender: body.sender?.trim() || "Spectator",
-      message: body.message?.trim() || "Ride On!",
-      timestamp: Date.now()
-    };
 
     await appendCheer(cheer);
 

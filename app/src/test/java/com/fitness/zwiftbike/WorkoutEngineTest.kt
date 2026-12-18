@@ -255,4 +255,44 @@ class WorkoutEngineTest {
         val afterSecondBack = afterCockpitBack.reduceBackPress()
         assertEquals(false, afterSecondBack.isExitConfirmModalOpen)
     }
+
+    @Test
+    fun rampTestStartsAt60PercentAndClampsShortTestFtp() {
+        val ramp = WorkoutEngine.getPresetById("preset_ramp_test")
+        val firstRampStep = ramp.steps.first { it.name.startsWith("Step 1") }
+        assertEquals(0.60f, firstRampStep.targetPowerFraction, 0.001f)
+
+        val shortTestWatts = List(45) { 400 }
+        assertEquals(300, WorkoutEngine.calculateRampTestFtp(shortTestWatts))
+
+        val hugeTestWatts = List(90) { 1000 }
+        assertEquals(550, WorkoutEngine.calculateRampTestFtp(hugeTestWatts))
+
+        val lowTestWatts = List(90) { 40 }
+        assertEquals(60, WorkoutEngine.calculateRampTestFtp(lowTestWatts))
+    }
+
+    @Test
+    fun parseZwoHandlesCommentsFloatDurationsAndCapsRepeats() {
+        val zwoWithCommentsAndFloats = """
+            <workout_file>
+              <!-- Sample XML comment that might confuse naive parsing -->
+              <name>Hardened ZWO</name>
+              <workout>
+                <Warmup Duration="120.7" PowerLow="0.50" PowerHigh="0.70"/>
+                <IntervalsT Repeat="999" OnDuration="30.0" OffDuration="15" OnPower="NaN" OffPower="0.50"/>
+                <SteadyState Duration="60.2" Power="0.85"/>
+              </workout>
+            </workout_file>
+        """.trimIndent()
+
+        val workout = WorkoutEngine.parseZwoWorkout(zwoWithCommentsAndFloats)
+        assertNotNull(workout)
+        assertEquals("Hardened ZWO", workout?.name)
+        // 1 Warmup + (capped 50 repeats * 2) + 1 SteadyState = 102 steps
+        assertEquals(102, workout?.steps?.size)
+        assertEquals(121, workout?.steps?.first()?.durationSeconds)
+        // NaN OnPower falls back safely to default 1.10f
+        assertEquals(1.10f, workout?.steps?.get(1)?.targetPowerFraction ?: 0f, 0.001f)
+    }
 }

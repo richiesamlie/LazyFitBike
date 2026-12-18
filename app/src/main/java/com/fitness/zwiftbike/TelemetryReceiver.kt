@@ -33,7 +33,7 @@ class TelemetryReceiver(
 ) : MessageClient.OnMessageReceivedListener {
 
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope: CoroutineScope? = null
     private var udpJob: Job? = null
     private var udpSocket: DatagramSocket? = null
 
@@ -47,10 +47,11 @@ class TelemetryReceiver(
         fun parsePayload(raw: String): WatchTelemetryPacket? {
             val parts = raw.trim().split("|")
             if (parts.size < 5 || parts[0] != "v1" || parts[1] == "CTRL") return null
-            val mode = parts[1].uppercase()
-            val rpm = parts[2].toFloatOrNull() ?: return null
-            val bpm = parts[3].toIntOrNull() ?: return null
-            val ts = parts[4].toLongOrNull() ?: System.currentTimeMillis()
+            val mode = parts[1].trim().uppercase()
+            if (mode != "ANKLE" && mode != "WRIST") return null
+            val rpm = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(0f, 220f) ?: return null
+            val bpm = parts[3].toIntOrNull()?.takeIf { it in 0..240 } ?: return null
+            val ts = parts[4].toLongOrNull()?.takeIf { it > 0L } ?: System.currentTimeMillis()
             return WatchTelemetryPacket(mode = mode, rpm = rpm, bpm = bpm, timestampMs = ts)
         }
 
@@ -69,9 +70,16 @@ class TelemetryReceiver(
         }
 
         udpJob?.cancel()
-        udpJob = scope.launch {
+        runCatching { udpSocket?.close() }
+        val activeScope = scope?.takeIf { it.isActive } ?: CoroutineScope(SupervisorJob() + Dispatchers.IO).also {
+            scope = it
+        }
+        udpJob = activeScope.launch {
             runCatching {
-                val socket = DatagramSocket(UDP_PORT)
+                val socket = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(UDP_PORT))
+                }
                 udpSocket = socket
                 val buffer = ByteArray(256)
                 while (isActive && !socket.isClosed) {
@@ -108,7 +116,10 @@ class TelemetryReceiver(
         runCatching {
             udpSocket?.close()
         }
+        udpSocket = null
         udpJob?.cancel()
-        scope.cancel()
+        udpJob = null
+        scope?.cancel()
+        scope = null
     }
 }

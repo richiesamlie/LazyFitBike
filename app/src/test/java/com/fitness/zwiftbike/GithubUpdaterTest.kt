@@ -74,4 +74,35 @@ class GithubUpdaterTest {
         )
         assertEquals(null, parsed?.watchApkUrl)
     }
+
+    @Test
+    fun parseReleaseJsonExtractsSha256DigestsAndRejectsUntrustedHosts() {
+        val validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val json = """
+            {
+              "tag_name": "v1.3.0",
+              "name": "LazyFitBike v1.3.0",
+              "assets": [
+                {
+                  "name": "LazyFitBike-phone.apk",
+                  "digest": "sha256:$validSha",
+                  "browser_download_url": "https://github.com/richiesamlie/LazyFitBike/releases/download/v1.3.0/LazyFitBike-phone.apk"
+                },
+                {
+                  "name": "LazyFitBike-watch.apk",
+                  "browser_download_url": "https://evil.example.com/LazyFitBike-watch.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GithubUpdater.parseReleaseJson(json)
+        assertNotNull(parsed)
+        assertEquals(validSha, parsed?.phoneApkSha256)
+        assertEquals(null, parsed?.watchApkUrl)
+
+        assertEquals(true, GithubUpdater.isAllowedGithubDownloadUrl("https://objects.githubusercontent.com/file.apk"))
+        assertEquals(false, GithubUpdater.isAllowedGithubDownloadUrl("http://github.com/richiesamlie/LazyFitBike/a.apk"))
+        assertEquals(false, GithubUpdater.isAllowedGithubDownloadUrl("https://attacker.github.com.evil.org/a.apk"))
+    }
 }

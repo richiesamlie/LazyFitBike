@@ -1,5 +1,7 @@
 package com.fitness.zwiftbike
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -21,16 +23,27 @@ object GoogleDriveSyncManager {
      * Builds a clean standard filename for Google Drive cloud vault storage.
      */
     fun buildBackupFileName(prefix: String, routeOrWorkoutName: String, extension: String): String {
+        val cleanPrefix = prefix
+            .replace("[^a-zA-Z0-9_\\-]".toRegex(), "_")
+            .trim('_')
+            .take(16)
+            .ifEmpty { "EXPORT" }
         val cleanName = routeOrWorkoutName
             .replace("[^a-zA-Z0-9_\\-]".toRegex(), "_")
             .trim('_')
+            .take(64)
+            .ifEmpty { "ride" }
         val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val ext = extension.removePrefix(".")
-        return "LazyFitBike_${prefix}_${cleanName}_${timeStamp}.${ext}"
+            .replace("[^a-zA-Z0-9]".toRegex(), "")
+            .take(10)
+            .ifEmpty { "dat" }
+        return "LazyFitBike_${cleanPrefix}_${cleanName}_${timeStamp}.${ext}"
     }
 
     /**
-     * Builds an Android Intent targeting Google Drive ("Save to Drive") for an exported file.
+     * Builds an Android Intent targeting Google Drive ("Save to Drive") when compatible,
+     * falling back to any compatible share handler.
      */
     fun createGoogleDriveUploadIntent(context: Context, file: File, mimeType: String): Intent {
         val uri = FileProvider.getUriForFile(
@@ -44,18 +57,15 @@ object GoogleDriveSyncManager {
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_TITLE, file.name)
             putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Cloud Backup: ${file.name}")
+            clipData = ClipData.newRawUri(null, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
-        // Test if Google Drive app is installed on user device
         val pm = context.packageManager
-        val isDriveInstalled = runCatching {
-            pm.getPackageInfo(GOOGLE_DRIVE_PACKAGE, 0)
-            true
-        }.getOrDefault(false)
-
-        if (isDriveInstalled) {
-            intent.setPackage(GOOGLE_DRIVE_PACKAGE)
+        intent.setPackage(GOOGLE_DRIVE_PACKAGE)
+        val canDriveHandle = runCatching { intent.resolveActivity(pm) != null }.getOrDefault(false)
+        if (!canDriveHandle) {
+            intent.setPackage(null)
         }
 
         return intent
@@ -68,7 +78,9 @@ object GoogleDriveSyncManager {
         return runCatching {
             val intent = createGoogleDriveUploadIntent(context, file, mimeType)
             val chooser = Intent.createChooser(intent, "Backup to Google Drive Vault").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
             context.startActivity(chooser)
             true

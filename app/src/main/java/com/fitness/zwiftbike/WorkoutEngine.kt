@@ -1,8 +1,5 @@
 package com.fitness.zwiftbike
 
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
-import java.io.StringReader
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -43,23 +40,23 @@ object WorkoutEngine {
             )
         )
 
-        // Ramp Steps: 60s each, from 60% up to 160% in +6% increments (17 steps)
-        var powerFrac = 0.60f
-        while (powerFrac <= 1.62f) {
-            val stepWattsFraction = ((powerFrac * 100).roundToInt()) / 100f
+        // Ramp Steps: 60s each, from 60% up to 162% in +6% increments (18 steps)
+        var stepNum = 1
+        var stepPct = 60
+        while (stepPct <= 162) {
+            val stepWattsFraction = stepPct / 100f
             val zone = resolveZoneForFraction(stepWattsFraction)
-            val stepPct = (stepWattsFraction * 100).roundToInt()
             steps.add(
                 WorkoutStep(
                     index = idx++,
-                    name = "Step $idx ($stepPct%)",
+                    name = "Step ${stepNum++} ($stepPct%)",
                     durationSeconds = 60,
                     targetPowerFraction = stepWattsFraction,
                     targetCadenceRpm = 90,
                     zone = zone
                 )
             )
-            powerFrac += 0.06f
+            stepPct += 6
         }
 
         // Cooldown: 300s (5m) @ 40%
@@ -387,10 +384,37 @@ object WorkoutEngine {
     // 2. .ZWO (ZWIFT WORKOUT XML) PARSER
     // =========================================================================
 
+    private val xmlCommentRegex = Regex("""<!--[\s\S]*?-->""")
     private val nameRegex = Regex("""<name>([^<]+)</name>""", RegexOption.IGNORE_CASE)
     private val descRegex = Regex("""<description>([^<]+)</description>""", RegexOption.IGNORE_CASE)
-    private val tagRegex = Regex("""<([a-zA-Z0-9]+)\s+([^>]+)/?>""", RegexOption.IGNORE_CASE)
+    private val tagRegex = Regex("""<([a-zA-Z0-9]+)(?:\s+((?:[^>"']|"[^"]*"|'[^']*')*))?/?>""", RegexOption.IGNORE_CASE)
     private val attrRegex = Regex("""([a-zA-Z0-9]+)\s*=\s*["']([^"']*)["']""")
+
+    private const val MAX_ZWO_INPUT_CHARS = 2_000_000
+    private const val MAX_ZWO_STEPS = 200
+    private const val MAX_ZWO_REPEAT = 50
+
+    private fun parseDurationAttr(raw: String?, defaultVal: Int, minVal: Int): Int {
+        val parsed = raw?.trim()?.toFloatOrNull()
+            ?.takeIf { it.isFinite() }
+            ?.roundToInt()
+            ?: defaultVal
+        return parsed.coerceIn(minVal, 14400)
+    }
+
+    private fun parsePowerAttr(raw: String?, defaultVal: Float): Float {
+        val parsed = raw?.trim()?.toFloatOrNull()
+            ?.takeIf { it.isFinite() }
+            ?: defaultVal
+        return parsed.coerceIn(0.10f, 3.00f)
+    }
+
+    private fun sanitizeXmlLabel(raw: String?, fallback: String, maxLen: Int): String {
+        val cleaned = raw?.replace(Regex("""[\r\n\t\u0000-\u001F\u007F]+"""), " ")
+            ?.trim()
+            ?.take(maxLen)
+        return if (cleaned.isNullOrEmpty()) fallback else cleaned
+    }
 
     /**
      * Parses a standard Zwift `.zwo` XML file into a [Workout] domain model.
@@ -398,39 +422,49 @@ object WorkoutEngine {
      * Android runtime and host JVM unit tests without external parser dependencies.
      */
     fun parseZwoWorkout(xmlContent: String): Workout? {
-        if (xmlContent.isBlank()) return null
+        if (xmlContent.isBlank() || xmlContent.length > MAX_ZWO_INPUT_CHARS) return null
 
         return runCatching {
-            val workoutName = nameRegex.find(xmlContent)?.groupValues?.getOrNull(1)?.trim()
-                ?.takeIf { it.isNotEmpty() } ?: "Imported ZWO Workout"
-            val workoutDesc = descRegex.find(xmlContent)?.groupValues?.getOrNull(1)?.trim()
-                ?.takeIf { it.isNotEmpty() } ?: "Imported from .ZWO file"
+            val strippedXml = xmlCommentRegex.replace(xmlContent, "")
+            val workoutName = sanitizeXmlLabel(
+                nameRegex.find(strippedXml)?.groupValues?.getOrNull(1),
+                "Imported ZWO Workout",
+                80
+            )
+            val workoutDesc = sanitizeXmlLabel(
+                descRegex.find(strippedXml)?.groupValues?.getOrNull(1),
+                "Imported from .ZWO file",
+                200
+            )
 
             val steps = mutableListOf<WorkoutStep>()
             var stepIndex = 0
 
-            for (tagMatch in tagRegex.findAll(xmlContent)) {
+            for (tagMatch in tagRegex.findAll(strippedXml)) {
+                if (steps.size >= MAX_ZWO_STEPS) break
                 val tagName = tagMatch.groupValues[1].lowercase()
                 val attrString = tagMatch.groupValues[2]
 
                 val attrs = mutableMapOf<String, String>()
-                for (attrMatch in attrRegex.findAll(attrString)) {
-                    attrs[attrMatch.groupValues[1].lowercase()] = attrMatch.groupValues[2]
+                if (attrString.isNotBlank()) {
+                    for (attrMatch in attrRegex.findAll(attrString)) {
+                        attrs[attrMatch.groupValues[1].lowercase()] = attrMatch.groupValues[2]
+                    }
                 }
 
                 when (tagName) {
                     "warmup" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 600
-                        val pLow = attrs["powerlow"]?.toFloatOrNull() ?: 0.45f
-                        val pHigh = attrs["powerhigh"]?.toFloatOrNull() ?: 0.75f
-                        val cad = attrs["cadence"]?.toIntOrNull()
+                        val duration = parseDurationAttr(attrs["duration"], 600, 10)
+                        val pLow = parsePowerAttr(attrs["powerlow"], 0.45f)
+                        val pHigh = parsePowerAttr(attrs["powerhigh"], 0.75f)
+                        val cad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
                         val avgPower = (pLow + pHigh) / 2f
                         val zone = resolveZoneForFraction(avgPower)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Warmup",
-                                durationSeconds = max(10, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = pLow,
                                 targetPowerFractionHigh = pHigh,
                                 targetCadenceRpm = cad,
@@ -439,15 +473,15 @@ object WorkoutEngine {
                         )
                     }
                     "steadystate" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 300
-                        val power = attrs["power"]?.toFloatOrNull() ?: 0.80f
-                        val cad = attrs["cadence"]?.toIntOrNull()
+                        val duration = parseDurationAttr(attrs["duration"], 300, 5)
+                        val power = parsePowerAttr(attrs["power"], 0.80f)
+                        val cad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
                         val zone = resolveZoneForFraction(power)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Steady State (${(power * 100).roundToInt()}%)",
-                                durationSeconds = max(5, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = power,
                                 targetCadenceRpm = cad,
                                 zone = zone
@@ -455,17 +489,17 @@ object WorkoutEngine {
                         )
                     }
                     "ramp" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 300
-                        val pLow = attrs["powerlow"]?.toFloatOrNull() ?: 0.70f
-                        val pHigh = attrs["powerhigh"]?.toFloatOrNull() ?: 1.00f
-                        val cad = attrs["cadence"]?.toIntOrNull()
+                        val duration = parseDurationAttr(attrs["duration"], 300, 10)
+                        val pLow = parsePowerAttr(attrs["powerlow"], 0.70f)
+                        val pHigh = parsePowerAttr(attrs["powerhigh"], 1.00f)
+                        val cad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
                         val avgPower = (pLow + pHigh) / 2f
                         val zone = resolveZoneForFraction(avgPower)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Ramp (${(pLow * 100).roundToInt()}%-${(pHigh * 100).roundToInt()}%)",
-                                durationSeconds = max(10, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = pLow,
                                 targetPowerFractionHigh = pHigh,
                                 targetCadenceRpm = cad,
@@ -474,23 +508,24 @@ object WorkoutEngine {
                         )
                     }
                     "intervalst" -> {
-                        val repeat = attrs["repeat"]?.toIntOrNull() ?: 3
-                        val onDuration = attrs["onduration"]?.toIntOrNull() ?: 60
-                        val offDuration = attrs["offduration"]?.toIntOrNull() ?: 60
-                        val onPower = attrs["onpower"]?.toFloatOrNull() ?: 1.10f
-                        val offPower = attrs["offpower"]?.toFloatOrNull() ?: 0.50f
-                        val onCad = attrs["cadence"]?.toIntOrNull()
-                        val offCad = attrs["cadenceresting"]?.toIntOrNull()
+                        val repeat = (attrs["repeat"]?.toIntOrNull() ?: 3).coerceIn(1, MAX_ZWO_REPEAT)
+                        val onDuration = parseDurationAttr(attrs["onduration"], 60, 5)
+                        val offDuration = parseDurationAttr(attrs["offduration"], 60, 5)
+                        val onPower = parsePowerAttr(attrs["onpower"], 1.10f)
+                        val offPower = parsePowerAttr(attrs["offpower"], 0.50f)
+                        val onCad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
+                        val offCad = attrs["cadenceresting"]?.toIntOrNull()?.coerceIn(40, 160)
 
                         val onZone = resolveZoneForFraction(onPower)
                         val offZone = resolveZoneForFraction(offPower)
 
                         for (r in 1..repeat) {
+                            if (steps.size + 2 > MAX_ZWO_STEPS) break
                             steps.add(
                                 WorkoutStep(
                                     index = stepIndex++,
                                     name = "Work $r/$repeat (${(onPower * 100).roundToInt()}%)",
-                                    durationSeconds = max(5, onDuration),
+                                    durationSeconds = onDuration,
                                     targetPowerFraction = onPower,
                                     targetCadenceRpm = onCad,
                                     zone = onZone
@@ -500,7 +535,7 @@ object WorkoutEngine {
                                 WorkoutStep(
                                     index = stepIndex++,
                                     name = "Rest $r/$repeat (${(offPower * 100).roundToInt()}%)",
-                                    durationSeconds = max(5, offDuration),
+                                    durationSeconds = offDuration,
                                     targetPowerFraction = offPower,
                                     targetCadenceRpm = offCad,
                                     zone = offZone
@@ -509,17 +544,17 @@ object WorkoutEngine {
                         }
                     }
                     "cooldown" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 300
-                        val pLow = attrs["powerlow"]?.toFloatOrNull() ?: 0.60f
-                        val pHigh = attrs["powerhigh"]?.toFloatOrNull() ?: 0.40f
-                        val cad = attrs["cadence"]?.toIntOrNull()
+                        val duration = parseDurationAttr(attrs["duration"], 300, 10)
+                        val pLow = parsePowerAttr(attrs["powerlow"], 0.60f)
+                        val pHigh = parsePowerAttr(attrs["powerhigh"], 0.40f)
+                        val cad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
                         val avgPower = (pLow + pHigh) / 2f
                         val zone = resolveZoneForFraction(avgPower)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Cooldown",
-                                durationSeconds = max(10, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = pLow,
                                 targetPowerFractionHigh = pHigh,
                                 targetCadenceRpm = cad,
@@ -528,13 +563,13 @@ object WorkoutEngine {
                         )
                     }
                     "freeride" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 300
-                        val cad = attrs["cadence"]?.toIntOrNull()
+                        val duration = parseDurationAttr(attrs["duration"], 300, 10)
+                        val cad = attrs["cadence"]?.toIntOrNull()?.coerceIn(40, 160)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Free Ride",
-                                durationSeconds = max(10, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = 0.65f,
                                 targetCadenceRpm = cad,
                                 zone = 2
@@ -542,12 +577,12 @@ object WorkoutEngine {
                         )
                     }
                     "maxeffort" -> {
-                        val duration = attrs["duration"]?.toIntOrNull() ?: 60
+                        val duration = parseDurationAttr(attrs["duration"], 60, 5)
                         steps.add(
                             WorkoutStep(
                                 index = stepIndex++,
                                 name = "Max Effort",
-                                durationSeconds = max(5, duration),
+                                durationSeconds = duration,
                                 targetPowerFraction = 1.50f,
                                 targetCadenceRpm = 105,
                                 zone = 5
@@ -559,7 +594,7 @@ object WorkoutEngine {
 
             if (steps.isEmpty()) return null
 
-            val workoutId = "zwo_" + abs(workoutName.hashCode()).toString(16)
+            val workoutId = "zwo_" + workoutName.hashCode().toUInt().toString(16)
             Workout(
                 id = workoutId,
                 name = workoutName,
@@ -647,7 +682,7 @@ object WorkoutEngine {
     fun calculateRampTestFtp(wattsPerSecond: List<Int>): Int {
         if (wattsPerSecond.isEmpty()) return 200
         if (wattsPerSecond.size < 60) {
-            return (wattsPerSecond.maxOrNull()?.times(0.75f) ?: 200f).roundToInt()
+            return (wattsPerSecond.maxOrNull()?.times(0.75f) ?: 200f).roundToInt().coerceIn(60, 550)
         }
 
         var rollingSum = 0.0
@@ -716,18 +751,18 @@ object WorkoutEngine {
         // Cadence priority if target cadence is explicitly specified
         if (targetCadenceRpm != null) {
             if (actualRpm < targetCadenceRpm - 12 && actualRpm > 0) {
-                return "▲ SPIN FASTER ($targetCadenceRpm RPM)"
+                return "SPIN FASTER ($targetCadenceRpm RPM)"
             }
             if (actualRpm > targetCadenceRpm + 15) {
-                return "▼ LOWER CADENCE ($targetCadenceRpm RPM)"
+                return "LOWER CADENCE ($targetCadenceRpm RPM)"
             }
         }
 
         val powerDiff = actualWatts - targetWatts
         return when {
-            powerDiff < -22 -> "▲ PUSH MORE WATTS"
-            powerDiff > 28 -> "▼ EASE OFF"
-            else -> "✔ ON TARGET"
+            powerDiff < -22 -> "PUSH MORE WATTS"
+            powerDiff > 28 -> "EASE OFF"
+            else -> "ON TARGET"
         }
     }
 

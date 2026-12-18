@@ -127,18 +127,95 @@ object TelemetryBroadcaster {
     }
 
     /**
+     * Extracts a JSON string value for a given key, supporting escaped quotes, braces, and backslashes.
+     */
+    private fun extractJsonStringField(objJson: String, key: String): String? {
+        val keyPattern = Regex(""""$key"\s*:\s*"""")
+        val match = keyPattern.find(objJson) ?: return null
+        var i = match.range.last + 1
+        val sb = StringBuilder()
+        while (i < objJson.length) {
+            val ch = objJson[i++]
+            if (ch == '"') {
+                return sb.toString()
+            } else if (ch == '\\' && i < objJson.length) {
+                when (val esc = objJson[i++]) {
+                    '"', '\\', '/' -> sb.append(esc)
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    'u' -> if (i + 4 <= objJson.length) {
+                        val hex = objJson.substring(i, i + 4).toIntOrNull(16)
+                        if (hex != null) {
+                            sb.append(hex.toChar())
+                            i += 4
+                        }
+                    }
+                    else -> sb.append(esc)
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Splits JSON objects `{...}` inside a JSON string while respecting quoted strings and escaped characters.
+     */
+    private fun extractTopLevelOrArrayObjects(json: String): List<String> {
+        val objects = mutableListOf<String>()
+        var i = 0
+        var inString = false
+        var escaped = false
+        var depth = 0
+        var objStart = -1
+        while (i < json.length) {
+            val ch = json[i]
+            if (escaped) {
+                escaped = false
+            } else if (ch == '\\' && inString) {
+                escaped = true
+            } else if (ch == '"') {
+                inString = !inString
+            } else if (!inString) {
+                if (ch == '{') {
+                    if (depth == 0 || (depth == 1 && objStart == -1)) {
+                        // Track leaf objects that represent cheer items
+                        objStart = i
+                    }
+                    depth++
+                } else if (ch == '}') {
+                    depth--
+                    if (objStart >= 0) {
+                        objects.add(json.substring(objStart, i + 1))
+                        objStart = -1
+                    }
+                }
+            }
+            i++
+        }
+        return objects
+    }
+
+    /**
      * Parses a /api/cheer JSON payload and returns Pair(cheerId, formattedMessage) for the newest cheer.
      */
     fun parseLatestCheer(json: String): Pair<String, String>? {
         return runCatching {
-            val itemRegex = Regex("""\{[^{}]*"id"\s*:\s*"([^"]+)"[^{}]*\}""")
-            val lastMatch = itemRegex.findAll(json).lastOrNull() ?: return null
-            val block = lastMatch.value
-            val id = lastMatch.groupValues[1]
-            val sender = Regex(""""sender"\s*:\s*"([^"]*)"""").find(block)?.groupValues?.get(1)?.ifBlank { "Spectator" } ?: "Spectator"
-            val msg = Regex(""""message"\s*:\s*"([^"]*)"""").find(block)?.groupValues?.get(1) ?: return null
-            if (id.isBlank() || msg.isBlank()) return null
-            id to "📣 $sender: $msg"
+            val objects = extractTopLevelOrArrayObjects(json)
+            var latest: Pair<String, String>? = null
+            for (block in objects) {
+                val id = extractJsonStringField(block, "id")?.trim().orEmpty()
+                val msg = extractJsonStringField(block, "message")?.trim().orEmpty()
+                if (id.isNotEmpty() && msg.isNotEmpty()) {
+                    val sender = extractJsonStringField(block, "sender")?.trim()?.ifBlank { "Spectator" } ?: "Spectator"
+                    latest = id to "$sender: $msg"
+                }
+            }
+            latest
         }.getOrNull()
     }
 
@@ -146,6 +223,13 @@ object TelemetryBroadcaster {
      * Serializes a SpectatorPacket into a standard JSON string without unmocked Android dependencies.
      */
     fun toJson(packet: SpectatorPacket): String {
+        val safeSpeed = if (packet.speedKmh.isFinite()) packet.speedKmh else 0f
+        val safeDist = if (packet.distanceKm.isFinite()) packet.distanceKm else 0f
+        val safeGrade = if (packet.slopeGradePercent.isFinite()) packet.slopeGradePercent else 0f
+        val safeLat = if (packet.lat.isFinite()) packet.lat else 0.0
+        val safeLon = if (packet.lon.isFinite()) packet.lon else 0.0
+        val safeEle = if (packet.elevationMeters.isFinite()) packet.elevationMeters else 0.0
+
         return buildString {
             append("{")
             append("\"riderName\":\"").append(escapeJson(packet.riderName)).append("\",")
@@ -153,17 +237,17 @@ object TelemetryBroadcaster {
             append("\"powerWatts\":").append(packet.powerWatts).append(",")
             append("\"heartRateBpm\":").append(packet.heartRateBpm).append(",")
             append("\"cadenceRpm\":").append(packet.cadenceRpm).append(",")
-            append("\"speedKmh\":").append(String.format(Locale.US, "%.2f", packet.speedKmh)).append(",")
-            append("\"distanceKm\":").append(String.format(Locale.US, "%.3f", packet.distanceKm)).append(",")
-            append("\"slopeGradePercent\":").append(String.format(Locale.US, "%.1f", packet.slopeGradePercent)).append(",")
+            append("\"speedKmh\":").append(String.format(Locale.US, "%.2f", safeSpeed)).append(",")
+            append("\"distanceKm\":").append(String.format(Locale.US, "%.3f", safeDist)).append(",")
+            append("\"slopeGradePercent\":").append(String.format(Locale.US, "%.1f", safeGrade)).append(",")
             append("\"normalizedPowerWatts\":").append(packet.normalizedPowerWatts).append(",")
             append("\"powerZone\":").append(packet.powerZone).append(",")
             append("\"hrZone\":").append(packet.hrZone).append(",")
             append("\"caloriesKcal\":").append(packet.caloriesKcal).append(",")
             append("\"routeName\":\"").append(escapeJson(packet.routeName)).append("\",")
-            append("\"lat\":").append(String.format(Locale.US, "%.6f", packet.lat)).append(",")
-            append("\"lon\":").append(String.format(Locale.US, "%.6f", packet.lon)).append(",")
-            append("\"elevationMeters\":").append(String.format(Locale.US, "%.1f", packet.elevationMeters)).append(",")
+            append("\"lat\":").append(String.format(Locale.US, "%.6f", safeLat)).append(",")
+            append("\"lon\":").append(String.format(Locale.US, "%.6f", safeLon)).append(",")
+            append("\"elevationMeters\":").append(String.format(Locale.US, "%.1f", safeEle)).append(",")
             append("\"workoutActive\":").append(packet.workoutActive).append(",")
             append("\"workoutName\":\"").append(escapeJson(packet.workoutName)).append("\",")
             append("\"workoutStepName\":\"").append(escapeJson(packet.workoutStepName)).append("\",")
@@ -174,32 +258,29 @@ object TelemetryBroadcaster {
     }
 
     /**
-     * Deserializes a SpectatorPacket JSON string with fallback regex matching.
+     * Deserializes a SpectatorPacket JSON string with escape-safe string parsing.
      */
     fun fromJson(json: String): SpectatorPacket? {
         return runCatching {
-            fun extractStr(key: String): String {
-                val match = Regex("\"$key\"\\s*:\\s*\"([^\"]*)\"").find(json)
-                return match?.groupValues?.get(1) ?: ""
-            }
+            fun extractStr(key: String): String = extractJsonStringField(json, key) ?: ""
             fun extractInt(key: String, default: Int = 0): Int {
-                val match = Regex("\"$key\"\\s*:\\s*(-?\\d+)").find(json)
+                val match = Regex(""""$key"\s*:\s*(-?\d+)""").find(json)
                 return match?.groupValues?.get(1)?.toIntOrNull() ?: default
             }
             fun extractLong(key: String, default: Long = 0L): Long {
-                val match = Regex("\"$key\"\\s*:\\s*(-?\\d+)").find(json)
+                val match = Regex(""""$key"\s*:\s*(-?\d+)""").find(json)
                 return match?.groupValues?.get(1)?.toLongOrNull() ?: default
             }
             fun extractFloat(key: String, default: Float = 0f): Float {
-                val match = Regex("\"$key\"\\s*:\\s*(-?[0-9.]+)").find(json)
-                return match?.groupValues?.get(1)?.toFloatOrNull() ?: default
+                val match = Regex(""""$key"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?)""").find(json)
+                return match?.groupValues?.get(1)?.toFloatOrNull()?.takeIf { it.isFinite() } ?: default
             }
             fun extractDouble(key: String, default: Double = 0.0): Double {
-                val match = Regex("\"$key\"\\s*:\\s*(-?[0-9.]+)").find(json)
-                return match?.groupValues?.get(1)?.toDoubleOrNull() ?: default
+                val match = Regex(""""$key"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?)""").find(json)
+                return match?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: default
             }
             fun extractBool(key: String, default: Boolean = false): Boolean {
-                val match = Regex("\"$key\"\\s*:\\s*(true|false)").find(json)
+                val match = Regex(""""$key"\s*:\s*(true|false)""").find(json)
                 return match?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: default
             }
 
@@ -237,13 +318,15 @@ object TelemetryBroadcaster {
         spectatorEndpoint: String,
         packet: SpectatorPacket,
         connectTimeoutMs: Int = 4000,
-        readTimeoutMs: Int = 4000
+        readTimeoutMs: Int = 4000,
+        authToken: String = ""
     ): Boolean {
         return broadcastWithDiagnostics(
             spectatorEndpoint = spectatorEndpoint,
             packet = packet,
             connectTimeoutMs = connectTimeoutMs,
-            readTimeoutMs = readTimeoutMs
+            readTimeoutMs = readTimeoutMs,
+            authToken = authToken
         ).success
     }
 
@@ -255,28 +338,51 @@ object TelemetryBroadcaster {
         packet: SpectatorPacket,
         connectTimeoutMs: Int = 4000,
         readTimeoutMs: Int = 4000,
-        bypassThrottle: Boolean = false
+        bypassThrottle: Boolean = false,
+        authToken: String = ""
     ): BroadcastResult {
         val normalized = normalizeEndpointUrl(spectatorEndpoint)
         if (normalized.isEmpty()) {
             return BroadcastResult(success = false, errorMessage = "Invalid spectator URL")
         }
 
-        val now = System.currentTimeMillis()
         if (!bypassThrottle) {
-            val last = lastBroadcastTimeMs.get()
-            if (now - last < MIN_BROADCAST_INTERVAL_MS) {
-                return BroadcastResult(success = false, endpoint = normalized, errorMessage = "Throttled")
+            while (true) {
+                val now = System.currentTimeMillis()
+                val last = lastBroadcastTimeMs.get()
+                if (now - last < MIN_BROADCAST_INTERVAL_MS) {
+                    return BroadcastResult(success = false, endpoint = normalized, errorMessage = "Throttled")
+                }
+                if (lastBroadcastTimeMs.compareAndSet(last, now)) break
             }
+        } else {
+            lastBroadcastTimeMs.set(System.currentTimeMillis())
         }
-        lastBroadcastTimeMs.set(now)
 
         val jsonPayload = toJson(packet)
+        val initialUri = runCatching { URI(normalized) }.getOrNull()
+            ?: return BroadcastResult(success = false, errorMessage = "Invalid spectator URL")
+        val initialScheme = initialUri.scheme?.lowercase(Locale.US) ?: "https"
+        val initialHost = initialUri.host?.lowercase(Locale.US) ?: ""
+        val cleanToken = authToken.trim()
+
         return runCatching {
             var targetUrl = normalized
             var redirectCount = 0
 
             while (redirectCount <= 2) {
+                val currentUri = URI(targetUrl)
+                val currentScheme = currentUri.scheme?.lowercase(Locale.US) ?: ""
+                val currentHost = currentUri.host?.lowercase(Locale.US) ?: ""
+                // Disallow HTTPS -> HTTP downgrade redirects
+                if (initialScheme == "https" && currentScheme != "https") {
+                    return@runCatching BroadcastResult(
+                        success = false,
+                        endpoint = targetUrl,
+                        errorMessage = "Blocked insecure HTTPS->HTTP redirect"
+                    )
+                }
+
                 val connection = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
@@ -287,6 +393,10 @@ object TelemetryBroadcaster {
                     setRequestProperty("Accept", "application/json")
                     setRequestProperty("User-Agent", "LazyFitBike-Android/${BuildConfig.VERSION_NAME}")
                     setRequestProperty("X-LazyFit-Device", "Android-Phone")
+                    // Only send Bearer token to the same host and scheme
+                    if (cleanToken.isNotEmpty() && currentHost == initialHost && currentScheme == initialScheme) {
+                        setRequestProperty("Authorization", "Bearer $cleanToken")
+                    }
                 }
 
                 try {
@@ -352,6 +462,7 @@ object TelemetryBroadcaster {
         spectatorEndpoint: String,
         packet: SpectatorPacket,
         bypassThrottle: Boolean = false,
+        authToken: String = "",
         onCheerReceived: (String) -> Unit = {},
         onDiagnostics: (BroadcastResult) -> Unit = {},
         onResult: (Boolean) -> Unit = {}
@@ -372,7 +483,8 @@ object TelemetryBroadcaster {
                 val result = broadcastWithDiagnostics(
                     spectatorEndpoint = normalized,
                     packet = packet,
-                    bypassThrottle = bypassThrottle
+                    bypassThrottle = bypassThrottle,
+                    authToken = authToken
                 )
                 onResult(result.success)
                 onDiagnostics(result)
@@ -406,7 +518,10 @@ object TelemetryBroadcaster {
                         lastSeenCheerId = id
                         formatted
                     } else null
-                } else null
+                } else {
+                    runCatching { conn.errorStream?.close() }
+                    null
+                }
             } finally {
                 conn.disconnect()
             }

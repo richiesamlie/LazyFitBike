@@ -52,17 +52,23 @@ class CyclingPhysics(
         restingHr: Float,
         maxHr: Float
     ) {
-        this.riderWeightKg = riderWeightKg.coerceIn(35f, 180f)
-        this.bikeWeightKg = bikeWeightKg.coerceIn(5f, 25f)
-        this.ftpWatts = ftpWatts.coerceIn(60f, 550f)
-        this.restingHr = restingHr.coerceIn(35f, 100f)
-        this.maxHr = maxHr.coerceIn(130f, 230f).coerceAtLeast(this.restingHr + 30f)
+        val safeWeight = if (riderWeightKg.isFinite()) riderWeightKg.coerceIn(35f, 180f) else this.riderWeightKg
+        val safeBike = if (bikeWeightKg.isFinite()) bikeWeightKg.coerceIn(5f, 25f) else this.bikeWeightKg
+        val safeFtp = if (ftpWatts.isFinite()) ftpWatts.coerceIn(60f, 550f) else this.ftpWatts
+        val safeRestHr = if (restingHr.isFinite()) restingHr.coerceIn(35f, 100f) else this.restingHr
+        val safeMaxHr = if (maxHr.isFinite()) maxHr.coerceIn(130f, 230f) else this.maxHr
+        this.riderWeightKg = safeWeight
+        this.bikeWeightKg = safeBike
+        this.ftpWatts = safeFtp
+        this.restingHr = safeRestHr
+        this.maxHr = safeMaxHr.coerceAtLeast(this.restingHr + 30f)
     }
 
     companion object {
         fun computePowerZone(watts: Int, ftpWatts: Float): Int {
             if (watts <= 0) return 1
-            val pct = watts / ftpWatts.coerceAtLeast(60f)
+            val safeFtp = if (ftpWatts.isFinite()) ftpWatts.coerceAtLeast(60f) else 220f
+            val pct = watts / safeFtp
             return when {
                 pct < 0.55f -> 1
                 pct <= 0.75f -> 2
@@ -74,7 +80,8 @@ class CyclingPhysics(
 
         fun computeHrZone(bpm: Int, maxHr: Float): Int {
             if (bpm <= 0) return 1
-            val pct = bpm / maxHr.coerceAtLeast(120f)
+            val safeMax = if (maxHr.isFinite()) maxHr.coerceAtLeast(120f) else 190f
+            val pct = bpm / safeMax
             return when {
                 pct < 0.60f -> 1
                 pct <= 0.70f -> 2
@@ -110,11 +117,14 @@ class CyclingPhysics(
     }
 
     private fun computeHrPowerAndRpm(bpm: Int): Pair<Float, Float> {
-        if (bpm < restingHr + 8f) return 0f to 0f
-        val hrr = ((bpm - restingHr) / (maxHr - restingHr)).coerceIn(0f, 1.2f)
-        val watts = (ftpWatts * hrr.pow(1.35f)).coerceIn(0f, 900f)
+        val safeRestHr = if (restingHr.isFinite()) restingHr.coerceIn(35f, 100f) else 60f
+        val safeMaxHr = (if (maxHr.isFinite()) maxHr.coerceIn(130f, 230f) else 190f).coerceAtLeast(safeRestHr + 30f)
+        val safeFtp = if (ftpWatts.isFinite()) ftpWatts.coerceIn(60f, 550f) else 220f
+        if (bpm < safeRestHr + 8f) return 0f to 0f
+        val hrr = ((bpm - safeRestHr) / (safeMaxHr - safeRestHr)).coerceIn(0f, 1.2f)
+        val watts = (safeFtp * hrr.pow(1.35f)).coerceIn(0f, 900f)
         val syntheticRpm = if (watts > 0f) {
-            (55f + (watts / ftpWatts) * 35f).coerceIn(50f, 110f)
+            (55f + (watts / safeFtp) * 35f).coerceIn(50f, 110f)
         } else {
             0f
         }
@@ -122,10 +132,11 @@ class CyclingPhysics(
     }
 
     private fun computeRpmPower(rpm: Float, safeGear: Int): Pair<Float, Float> {
-        if (rpm < 5f) return 0f to 0f
+        if (!rpm.isFinite() || rpm < 5f) return 0f to 0f
+        val clampedRpm = rpm.coerceIn(0f, 220f)
         val gearMultiplier = 0.50f + (safeGear * 0.12f)
-        val watts = (gearMultiplier * 0.032f * rpm.pow(1.85f)).coerceIn(0f, 1200f)
-        return watts to rpm.coerceIn(0f, 160f)
+        val watts = (gearMultiplier * 0.032f * clampedRpm.pow(1.85f)).coerceIn(0f, 1200f)
+        return watts to clampedRpm.coerceIn(0f, 160f)
     }
 
     fun computePowerWatts(
@@ -135,17 +146,18 @@ class CyclingPhysics(
         gear: Int
     ): Pair<Float, Float> {
         val safeGear = gear.coerceIn(1, 12)
+        val safeRpm = if (rpm.isFinite()) rpm else 0f
         return if (mode == "WRIST") {
             val (hrWatts, hrRpm) = computeHrPowerAndRpm(bpm)
-            if (rpm >= 5f) {
-                val (rpmWatts, activeRpm) = computeRpmPower(rpm, safeGear)
+            if (safeRpm >= 5f) {
+                val (rpmWatts, activeRpm) = computeRpmPower(safeRpm, safeGear)
                 if (rpmWatts > hrWatts) rpmWatts to activeRpm else hrWatts to hrRpm
             } else {
                 hrWatts to hrRpm
             }
         } else {
             // ANKLE mode: strictly pedal-cadence driven so stopping feet (0 RPM) coasts to a stop
-            computeRpmPower(rpm, safeGear)
+            computeRpmPower(safeRpm, safeGear)
         }
     }
 
@@ -153,10 +165,11 @@ class CyclingPhysics(
      * Returns road gradient (%) at a given course distance along the 4000m loop.
      */
     fun getCourseGradePercent(distanceMeters: Float): Float {
+        if (!distanceMeters.isFinite()) return 0f
         val loopPos = ((distanceMeters % 4000f) + 4000f) % 4000f
         return when {
             loopPos < 1000f -> {
-                // Flat Velodrome Sprint: 0.0% to +1.2%
+                // Flat Velodrome Sprint: 0.0% to +0.6%
                 val t = loopPos / 1000f
                 (0.6f * sin(t * PI)).toFloat()
             }
@@ -171,7 +184,7 @@ class CyclingPhysics(
                 -1.5f - 4.0f * sin(t * PI).toFloat()
             }
             else -> {
-                // Valley Flats: -0.5% to +0.8%
+                // Valley Flats: -0.4% to +0.4%
                 val t = (loopPos - 3200f) / 800f
                 0.4f * sin(t * 2.0 * PI).toFloat()
             }
@@ -187,13 +200,16 @@ class CyclingPhysics(
         isDrafting: Boolean = false,
         overrideGradePercent: Float? = null
     ): PhysicsStepResult {
-        val dt = dtSeconds.coerceIn(0.001f, 1.0f)
+        val dt = if (dtSeconds.isFinite()) dtSeconds.coerceIn(0.001f, 1.0f) else 0.05f
         val safeGear = gear.coerceIn(1, 12)
         val (watts, effectiveRpm) = computePowerWatts(mode, rpm, bpm, safeGear)
-        val gradePercent = overrideGradePercent ?: getCourseGradePercent(totalDistanceMeters)
+        val rawGrade = overrideGradePercent?.takeIf { it.isFinite() } ?: getCourseGradePercent(totalDistanceMeters)
+        val gradePercent = rawGrade.coerceIn(-25f, 25f)
 
+        val safeRiderWeight = if (riderWeightKg.isFinite()) riderWeightKg.coerceIn(35f, 180f) else 70f
+        val safeBikeWeight = if (bikeWeightKg.isFinite()) bikeWeightKg.coerceIn(5f, 25f) else 9f
         val vMs = currentSpeedKmh / 3.6f
-        val totalMass = riderWeightKg + bikeWeightKg
+        val totalMass = safeRiderWeight + safeBikeWeight
 
         val dragFactor = if (isDrafting) constants.draftingAeroFactor else 1.0f
         val fAero = 0.5f * constants.airDensityRho * constants.cdaAero * dragFactor * vMs * vMs
@@ -214,13 +230,15 @@ class CyclingPhysics(
             0f
         }
 
-        val accelMs2 = if (watts <= 0.5f && gradePercent >= -0.5f) {
-            // Smooth coast-down when rider stops pedaling
-            -1.2f
+        val accelMs2 = if (watts <= 0.5f) {
+            // Smooth coast-down combining road drag/gravity with gradual indoor flywheel resistance
+            val naturalCoast = (0f - fAero - fRoll - fGrav) / totalMass
+            val trainerBrake = -0.60f * ((gradePercent + 1.5f) / 1.5f).coerceIn(0f, 1f)
+            naturalCoast + trainerBrake
         } else {
             val fDrive = watts / max(vMs, 0.8f)
             val rawAccel = (fDrive - fAero - fRoll - fGrav) / totalMass
-            if (watts > 0.5f && vMs < minCrawlVMs && rawAccel < 0.85f) {
+            if (vMs < minCrawlVMs && rawAccel < 0.85f) {
                 0.85f
             } else {
                 rawAccel
@@ -241,7 +259,7 @@ class CyclingPhysics(
 
         return PhysicsStepResult(
             watts = watts,
-            wattsPerKg = watts / riderWeightKg,
+            wattsPerKg = watts / safeRiderWeight,
             effectiveRpm = effectiveRpm,
             speedKmh = currentSpeedKmh,
             distanceMeters = totalDistanceMeters,

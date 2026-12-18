@@ -1,5 +1,7 @@
 package com.fitness.zwiftbike
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -11,6 +13,8 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -18,7 +22,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -30,6 +33,17 @@ object CanvaShareCardGenerator {
 
     private const val CARD_WIDTH = 1080
     private const val CARD_HEIGHT = 1920
+
+    private fun pruneOldCacheFiles(dir: File, maxKeep: Int = 10) {
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        if (files.size > maxKeep) {
+            files.drop(maxKeep).forEach { runCatching { it.delete() } }
+        }
+    }
+
+    private fun ellipsizeText(text: String, paint: Paint, maxWidth: Float): String {
+        return TextUtils.ellipsize(text, TextPaint(paint), maxWidth, TextUtils.TruncateAt.END).toString()
+    }
 
     /**
      * Renders a 1080x1920 social graphic bitmap from completed ride metrics and elevation data.
@@ -43,7 +57,8 @@ object CanvaShareCardGenerator {
         caloriesKcal: Int,
         avgRpm: Int,
         avgBpm: Int,
-        elevationWaypoints: List<GpsWaypoint> = emptyList()
+        elevationWaypoints: List<GpsWaypoint> = emptyList(),
+        isLiveWatchVerified: Boolean = false
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(CARD_WIDTH, CARD_HEIGHT, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -60,9 +75,9 @@ object CanvaShareCardGenerator {
         }
         canvas.drawText("LAZYFITBIKE · 3D INDOOR CYCLING", 80f, 130f, headerPaint)
 
-        // Connected status pill
+        // Telemetry source pill (honest labeling)
         val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#34D399")
+            color = Color.parseColor(if (isLiveWatchVerified) "#34D399" else "#FBBF24")
             style = Paint.Style.FILL
         }
         canvas.drawCircle(80f, 180f, 10f, statusPaint)
@@ -72,7 +87,8 @@ object CanvaShareCardGenerator {
             textSize = 26f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
         }
-        canvas.drawText("Galaxy Watch 4 Telemetry Verified", 105f, 188f, statusTextPaint)
+        val statusLabel = if (isLiveWatchVerified) "Galaxy Watch 4 Telemetry" else "Simulated / Unverified Session"
+        canvas.drawText(statusLabel, 105f, 188f, statusTextPaint)
 
         // Date
         val dateStr = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.US).format(Date())
@@ -89,14 +105,16 @@ object CanvaShareCardGenerator {
             textSize = 68f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(routeName.uppercase(Locale.US), 80f, 290f, routeTitlePaint)
+        val safeRouteTitle = ellipsizeText(routeName.uppercase(Locale.US), routeTitlePaint, CARD_WIDTH - 160f)
+        canvas.drawText(safeRouteTitle, 80f, 290f, routeTitlePaint)
 
         val regionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#C8F04A")
             textSize = 32f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText("$routeRegion · ${summary.workoutName}", 80f, 345f, regionPaint)
+        val safeSubtitle = ellipsizeText("$routeRegion · ${summary.workoutName}", regionPaint, CARD_WIDTH - 160f)
+        canvas.drawText(safeSubtitle, 80f, 345f, regionPaint)
 
         // 4. Hero Normalized Power Card
         val heroRect = RectF(80f, 390f, (CARD_WIDTH - 80).toFloat(), 640f)
@@ -124,14 +142,16 @@ object CanvaShareCardGenerator {
             textSize = 120f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText("${summary.normalizedPowerWatts}", 120f, 570f, heroWattsPaint)
+        val wattsStr = "${summary.normalizedPowerWatts}"
+        canvas.drawText(wattsStr, 120f, 570f, heroWattsPaint)
 
+        val wattsRightEdge = max(360f, 120f + heroWattsPaint.measureText(wattsStr) + 28f)
         val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F4F7F2")
             textSize = 42f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText("WATTS", 360f, 530f, unitPaint)
+        canvas.drawText("WATTS", wattsRightEdge, 530f, unitPaint)
 
         val wKg = summary.normalizedPowerWatts / riderWeightKg.coerceAtLeast(40f)
         val wKgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -139,9 +159,14 @@ object CanvaShareCardGenerator {
             textSize = 34f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(String.format(Locale.US, "%.1f W/kg  ·  IF %.2f", wKg, summary.intensityFactor), 360f, 580f, wKgPaint)
+        val wKgLabel = ellipsizeText(
+            String.format(Locale.US, "%.1f W/kg  ·  IF %.2f", wKg, summary.intensityFactor),
+            wKgPaint,
+            (CARD_WIDTH - 110f) - wattsRightEdge
+        )
+        canvas.drawText(wKgLabel, wattsRightEdge, 580f, wKgPaint)
 
-        // 5. 2x3 Metric Grid
+        // 5. 2x3 Metric Grid (honest values, "--" when no sensor samples recorded)
         val gridYStart = 680f
         val colW = (CARD_WIDTH - 160 - 20) / 2f
         val rowH = 140f
@@ -150,8 +175,8 @@ object CanvaShareCardGenerator {
             Triple("DISTANCE", String.format(Locale.US, "%.1f", distanceKm), "KM"),
             Triple("TIME", String.format(Locale.US, "%02d:%02d", summary.totalTimeSeconds / 60, summary.totalTimeSeconds % 60), "MIN"),
             Triple("TRAINING STRESS", "${summary.tss}", "TSS PTS"),
-            Triple("AVG CADENCE", if (avgRpm > 0) "$avgRpm" else "90", "RPM"),
-            Triple("AVG HEART RATE", if (avgBpm > 0) "$avgBpm" else "152", "BPM"),
+            Triple("AVG CADENCE", if (avgRpm > 0) "$avgRpm" else "--", if (avgRpm > 0) "RPM" else ""),
+            Triple("AVG HEART RATE", if (avgBpm > 0) "$avgBpm" else "--", if (avgBpm > 0) "BPM" else ""),
             Triple("ENERGY BURNED", "$caloriesKcal", "KCAL")
         )
 
@@ -189,13 +214,15 @@ object CanvaShareCardGenerator {
             }
             canvas.drawText(valStr, x + 24f, y + 104f, mValPaint)
 
-            val mUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#C8F04A")
-                textSize = 24f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            if (unit.isNotEmpty()) {
+                val mUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#C8F04A")
+                    textSize = 24f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                }
+                val valWidth = mValPaint.measureText(valStr)
+                canvas.drawText(unit, x + 24f + valWidth + 12f, y + 104f, mUnitPaint)
             }
-            val valWidth = mValPaint.measureText(valStr)
-            canvas.drawText(unit, x + 24f + valWidth + 12f, y + 104f, mUnitPaint)
         }
 
         // 6. Elevation Profile Ribbon (Topographical Ribbon)
@@ -222,61 +249,72 @@ object CanvaShareCardGenerator {
         }
         canvas.drawText("TOPOGRAPHICAL ELEVATION PROFILE", 110f, ribbonTop + 45f, elevTitlePaint)
 
-        // Draw elevation curve
-        val path = Path()
-        val fillPath = Path()
-        val wps = if (elevationWaypoints.size >= 2) elevationWaypoints else listOf(
-            GpsWaypoint(0.0, 0.0, 720.0, 0f, 0f, 0f),
-            GpsWaypoint(0.0, 0.0, 790.0, 2000f, 5f, 0f),
-            GpsWaypoint(0.0, 0.0, 920.0, 4000f, 7f, 0f),
-            GpsWaypoint(0.0, 0.0, 1100.0, 7000f, 9f, 0f),
-            GpsWaypoint(0.0, 0.0, 1340.0, 10000f, 11f, 0f),
-            GpsWaypoint(0.0, 0.0, 1650.0, 12500f, 12f, 0f),
-            GpsWaypoint(0.0, 0.0, 1850.0, 13800f, 8f, 0f)
-        )
+        if (elevationWaypoints.size >= 2) {
+            val path = Path()
+            val fillPath = Path()
+            val minEle = elevationWaypoints.minOfOrNull { it.ele }?.toFloat() ?: 0f
+            val maxEle = elevationWaypoints.maxOfOrNull { it.ele }?.toFloat() ?: 100f
+            val eleSpan = (maxEle - minEle).coerceAtLeast(25f)
+            val totalRouteDist = elevationWaypoints.last().cumulativeDistMeters - elevationWaypoints.first().cumulativeDistMeters
+            val startDist = elevationWaypoints.first().cumulativeDistMeters
 
-        val minEle = wps.minOfOrNull { it.ele }?.toFloat() ?: 500f
-        val maxEle = wps.maxOfOrNull { it.ele }?.toFloat() ?: 1800f
-        val eleSpan = (maxEle - minEle).coerceAtLeast(50f)
-        val graphL = 110f
-        val graphR = (CARD_WIDTH - 110).toFloat()
-        val graphT = ribbonTop + 75f
-        val graphB = ribbonBottom - 30f
+            val graphL = 110f
+            val graphR = (CARD_WIDTH - 110).toFloat()
+            val graphT = ribbonTop + 75f
+            val graphB = ribbonBottom - 30f
 
-        val ptsCount = wps.size
-        for (i in 0 until ptsCount) {
-            val wp = wps[i]
-            val px = graphL + (i.toFloat() / (ptsCount - 1)) * (graphR - graphL)
-            val py = graphB - ((wp.ele.toFloat() - minEle) / eleSpan) * (graphB - graphT)
-            if (i == 0) {
-                path.moveTo(px, py)
-                fillPath.moveTo(px, graphB)
-                fillPath.lineTo(px, py)
-            } else {
-                path.lineTo(px, py)
-                fillPath.lineTo(px, py)
+            val ptsCount = elevationWaypoints.size
+            for (i in 0 until ptsCount) {
+                val wp = elevationWaypoints[i]
+                val distFrac = if (totalRouteDist > 1f) {
+                    ((wp.cumulativeDistMeters - startDist) / totalRouteDist).coerceIn(0f, 1f)
+                } else {
+                    i.toFloat() / (ptsCount - 1)
+                }
+                val px = graphL + distFrac * (graphR - graphL)
+                val py = graphB - ((wp.ele.toFloat() - minEle) / eleSpan) * (graphB - graphT)
+                if (i == 0) {
+                    path.moveTo(px, py)
+                    fillPath.moveTo(px, graphB)
+                    fillPath.lineTo(px, py)
+                } else {
+                    path.lineTo(px, py)
+                    fillPath.lineTo(px, py)
+                }
             }
-        }
-        fillPath.lineTo(graphR, graphB)
-        fillPath.close()
+            fillPath.lineTo(graphR, graphB)
+            fillPath.close()
 
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, graphT, 0f, graphB,
-                Color.parseColor("#66C8F04A"),
-                Color.parseColor("#081F5A3A"),
-                Shader.TileMode.CLAMP
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, graphT, 0f, graphB,
+                    Color.parseColor("#66C8F04A"),
+                    Color.parseColor("#081F5A3A"),
+                    Shader.TileMode.CLAMP
+                )
+                style = Paint.Style.FILL
+            }
+            canvas.drawPath(fillPath, fillPaint)
+
+            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#C8F04A")
+                style = Paint.Style.STROKE
+                strokeWidth = 4f
+            }
+            canvas.drawPath(path, strokePaint)
+        } else {
+            val emptyElevPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#A9BDB0")
+                textSize = 26f
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawText(
+                "No route elevation profile available",
+                CARD_WIDTH / 2f,
+                (ribbonTop + ribbonBottom) / 2f + 18f,
+                emptyElevPaint
             )
-            style = Paint.Style.FILL
         }
-        canvas.drawPath(fillPath, fillPaint)
-
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#C8F04A")
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
-        }
-        canvas.drawPath(path, strokePaint)
 
         // 7. Achievement Badge / Star Compliance Card
         val badgeY = 1490f
@@ -293,29 +331,35 @@ object CanvaShareCardGenerator {
         canvas.drawRoundRect(badgeRect, 20f, 20f, badgeBgPaint)
         canvas.drawRoundRect(badgeRect, 20f, 20f, badgeBorderPaint)
 
-        val badgeTitle = if (summary.detectedFtpWatts != null) {
-            "NEW ESTIMATED FTP: ${summary.detectedFtpWatts} W"
-        } else {
-            "TARGET COMPLIANCE: ${summary.overallCompliancePercent.roundToInt()}% (${summary.totalStarsEarned}/${summary.maxStarsPossible} STARS)"
+        val badgeTitle = when {
+            summary.detectedFtpWatts != null -> "NEW ESTIMATED FTP: ${summary.detectedFtpWatts} W"
+            summary.maxStarsPossible > 0 -> "TARGET COMPLIANCE: ${summary.overallCompliancePercent.roundToInt()}% (${summary.totalStarsEarned}/${summary.maxStarsPossible} STARS)"
+            else -> "RIDE SESSION SUMMARY"
         }
         val badgeTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#C8F04A")
             textSize = 34f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(badgeTitle, 120f, badgeY + 68f, badgeTitlePaint)
+        canvas.drawText(ellipsizeText(badgeTitle, badgeTitlePaint, CARD_WIDTH - 240f), 120f, badgeY + 68f, badgeTitlePaint)
 
-        val badgeSub = if (summary.detectedFtpWatts != null) {
-            "Gained +${max(0, summary.detectedFtpWatts - summary.previousFtpWatts)}W from previous ${summary.previousFtpWatts}W FTP baseline"
-        } else {
-            "Completed all interval segments within targeted power brackets"
+        val badgeSub = when {
+            summary.detectedFtpWatts != null -> {
+                val delta = summary.detectedFtpWatts - summary.previousFtpWatts
+                val deltaText = if (delta >= 0) "+${delta}W" else "${delta}W"
+                "Changed by $deltaText from previous ${summary.previousFtpWatts}W FTP baseline"
+            }
+            summary.maxStarsPossible > 0 ->
+                "${summary.totalStarsEarned} of ${summary.maxStarsPossible} stars earned across completed intervals"
+            else ->
+                "Free ride telemetry recorded with Coggan NP, IF, and TSS metrics"
         }
         val badgeSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F4F7F2")
             textSize = 24f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
         }
-        canvas.drawText(badgeSub, 120f, badgeY + 115f, badgeSubPaint)
+        canvas.drawText(ellipsizeText(badgeSub, badgeSubPaint, CARD_WIDTH - 240f), 120f, badgeY + 115f, badgeSubPaint)
 
         // 8. Footer Branding
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -328,6 +372,74 @@ object CanvaShareCardGenerator {
         canvas.drawText("SHARED TELEMETRY STORY CARD", CARD_WIDTH / 2f, 1820f, footerPaint)
 
         return bitmap
+    }
+
+    fun generateStoryCardFile(
+        context: Context,
+        summary: WorkoutSummary,
+        routeName: String,
+        routeRegion: String,
+        riderWeightKg: Float,
+        distanceKm: Float,
+        caloriesKcal: Int,
+        avgRpm: Int,
+        avgBpm: Int,
+        elevationWaypoints: List<GpsWaypoint> = emptyList(),
+        isLiveWatchVerified: Boolean = false
+    ): File? {
+        return runCatching {
+            val bitmap = createStoryBitmap(
+                summary = summary,
+                routeName = routeName,
+                routeRegion = routeRegion,
+                riderWeightKg = riderWeightKg,
+                distanceKm = distanceKm,
+                caloriesKcal = caloriesKcal,
+                avgRpm = avgRpm,
+                avgBpm = avgBpm,
+                elevationWaypoints = elevationWaypoints,
+                isLiveWatchVerified = isLiveWatchVerified
+            )
+            try {
+                val dir = File(context.cacheDir, "rides").apply { mkdirs() }
+                pruneOldCacheFiles(dir, maxKeep = 9)
+                val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val file = File(dir, "LazyFitBike_Story_${timeStamp}.png")
+                FileOutputStream(file).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                file
+            } finally {
+                bitmap.recycle()
+            }
+        }.getOrNull()
+    }
+
+    fun shareStoryCardFile(context: Context, file: File, routeName: String): Boolean {
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Ride Story: $routeName")
+                putExtra(Intent.EXTRA_TEXT, "Completed $routeName on LazyFitBike")
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+
+            val chooser = Intent.createChooser(shareIntent, "Share Ride Card (Instagram / Canva / WhatsApp)").apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -343,48 +455,12 @@ object CanvaShareCardGenerator {
         caloriesKcal: Int,
         avgRpm: Int,
         avgBpm: Int,
-        elevationWaypoints: List<GpsWaypoint> = emptyList()
+        elevationWaypoints: List<GpsWaypoint> = emptyList(),
+        isLiveWatchVerified: Boolean = false
     ): File? {
-        return runCatching {
-            val bitmap = createStoryBitmap(
-                summary = summary,
-                routeName = routeName,
-                routeRegion = routeRegion,
-                riderWeightKg = riderWeightKg,
-                distanceKm = distanceKm,
-                caloriesKcal = caloriesKcal,
-                avgRpm = avgRpm,
-                avgBpm = avgBpm,
-                elevationWaypoints = elevationWaypoints
-            )
-
-            val dir = File(context.cacheDir, "rides").apply { mkdirs() }
-            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val file = File(dir, "LazyFitBike_Story_${timeStamp}.png")
-
-            FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/png"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Ride Story: $routeName")
-                putExtra(Intent.EXTRA_TEXT, "Conquered $routeName on LazyFitBike! #LazyFitBike #Cycling #Zwift")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-
-            val chooser = Intent.createChooser(shareIntent, "Share Ride Card (Instagram / Canva / WhatsApp)").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
-            file
-        }.getOrNull()
+        val file = generateStoryCardFile(
+            context, summary, routeName, routeRegion, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm, elevationWaypoints, isLiveWatchVerified
+        ) ?: return null
+        return if (shareStoryCardFile(context, file, routeName)) file else null
     }
 }

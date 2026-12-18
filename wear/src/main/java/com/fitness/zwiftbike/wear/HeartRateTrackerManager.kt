@@ -47,23 +47,21 @@ class HeartRateTrackerManager(
          * (API 36+ uses android.permission.health.READ_HEART_RATE; API <= 35 uses BODY_SENSORS).
          */
         fun hasHeartRatePermission(context: Context): Boolean {
-            val hasBodySensors = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.BODY_SENSORS
-            ) == PackageManager.PERMISSION_GRANTED
-            val hasGranularHr = if (Build.VERSION.SDK_INT >= 36) {
+            return if (Build.VERSION.SDK_INT >= 36) {
                 ContextCompat.checkSelfPermission(
                     context,
                     PERMISSION_READ_HEART_RATE
                 ) == PackageManager.PERMISSION_GRANTED
             } else {
-                false
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BODY_SENSORS
+                ) == PackageManager.PERMISSION_GRANTED
             }
-            return hasBodySensors || hasGranularHr
         }
 
         /**
-         * Permissions to request at runtime in MainActivity (following Heartline's PermissionPolicy).
+         * Permissions to request at runtime in MainActivity.
          */
         fun requiredRuntimePermissions(): List<String> {
             val list = mutableListOf<String>()
@@ -72,7 +70,6 @@ class HeartRateTrackerManager(
             } else {
                 list.add(Manifest.permission.BODY_SENSORS)
             }
-            list.add(Manifest.permission.BODY_SENSORS)
             list.add(Manifest.permission.ACTIVITY_RECOGNITION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 list.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -81,10 +78,12 @@ class HeartRateTrackerManager(
         }
     }
 
+    private val lock = Any()
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private var samsungService: HealthTrackingService? = null
     private var samsungHrTracker: HealthTracker? = null
     private var isMeasureCallbackRegistered = false
+    @Volatile
     private var isRunning = false
 
     private val measureCallback = object : MeasureCallback {
@@ -94,6 +93,7 @@ class HeartRateTrackerManager(
         ) = Unit
 
         override fun onDataReceived(data: DataPointContainer) {
+            if (!isRunning) return
             val points = data.getData(DataType.HEART_RATE_BPM)
             for (pt in points) {
                 val bpm = pt.value.roundToInt()
@@ -106,53 +106,56 @@ class HeartRateTrackerManager(
 
     private val samsungConnectionListener = object : ConnectionListener {
         override fun onConnectionSuccess() {
-            if (!isRunning) return
-            runCatching {
-                val svc = samsungService ?: return
-                val supported = svc.trackingCapability?.supportHealthTrackerTypes.orEmpty()
-                if (HealthTrackerType.HEART_RATE_CONTINUOUS in supported) {
-                    val tracker = svc.getHealthTracker(HealthTrackerType.HEART_RATE_CONTINUOUS)
-                    samsungHrTracker = tracker
-                    tracker.setEventListener(object : HealthTracker.TrackerEventListener {
-                        override fun onDataReceived(points: List<DataPoint>) {
-                            for (point in points) {
-                                val rawHr = runCatching {
-                                    point.getValue(ValueKey.HeartRateSet.HEART_RATE)
-                                }.getOrNull() ?: 0
-                                val status = runCatching {
-                                    point.getValue(ValueKey.HeartRateSet.HEART_RATE_STATUS)
-                                }.getOrNull() ?: 0
-                                val ibis = runCatching {
-                                    point.getValue(ValueKey.HeartRateSet.IBI_LIST)
-                                }.getOrNull().orEmpty()
+            synchronized(lock) {
+                if (!isRunning) return
+                runCatching {
+                    val svc = samsungService ?: return
+                    val supported = svc.trackingCapability?.supportHealthTrackerTypes.orEmpty()
+                    if (HealthTrackerType.HEART_RATE_CONTINUOUS in supported) {
+                        val tracker = svc.getHealthTracker(HealthTrackerType.HEART_RATE_CONTINUOUS)
+                        samsungHrTracker = tracker
+                        tracker.setEventListener(object : HealthTracker.TrackerEventListener {
+                            override fun onDataReceived(points: List<DataPoint>) {
+                                if (!isRunning) return
+                                for (point in points) {
+                                    val rawHr = runCatching {
+                                        point.getValue(ValueKey.HeartRateSet.HEART_RATE)
+                                    }.getOrNull() ?: 0
+                                    val status = runCatching {
+                                        point.getValue(ValueKey.HeartRateSet.HEART_RATE_STATUS)
+                                    }.getOrNull() ?: 0
+                                    val ibis = runCatching {
+                                        point.getValue(ValueKey.HeartRateSet.IBI_LIST)
+                                    }.getOrNull().orEmpty()
 
-                                val resolvedBpm = when {
-                                    rawHr in 30..230 -> rawHr
-                                    // Heartline HrSamples fallback: compute BPM from IBI_LIST during initial lock
-                                    ibis.isNotEmpty() -> {
-                                        val validIbis = ibis.filter { it in 260..2000 }.sorted()
-                                        if (validIbis.isNotEmpty()) {
-                                            val medianIbi = validIbis[validIbis.size / 2]
-                                            (60_000 / medianIbi).coerceIn(30, 230)
-                                        } else 0
+                                    val resolvedBpm = when {
+                                        rawHr in 30..230 -> rawHr
+                                        // Fallback: compute BPM from IBI_LIST during initial lock
+                                        ibis.isNotEmpty() -> {
+                                            val validIbis = ibis.filter { it in 260..2000 }.sorted()
+                                            if (validIbis.isNotEmpty()) {
+                                                val medianIbi = validIbis[validIbis.size / 2]
+                                                (60_000 / medianIbi).coerceIn(30, 230)
+                                            } else 0
+                                        }
+                                        else -> 0
                                     }
-                                    else -> 0
-                                }
 
-                                if (resolvedBpm in 30..230) {
-                                    onBpmDetected(resolvedBpm, "SDK")
-                                } else if (status == -3) {
-                                    onStatusUpdate("OFF WRIST")
+                                    if (resolvedBpm in 30..230) {
+                                        onBpmDetected(resolvedBpm, "SDK")
+                                    } else if (status == -3) {
+                                        onStatusUpdate("OFF WRIST")
+                                    }
                                 }
                             }
-                        }
 
-                        override fun onFlushCompleted() = Unit
+                            override fun onFlushCompleted() = Unit
 
-                        override fun onError(error: HealthTracker.TrackerError) {
-                            // If SDK_POLICY_ERROR (Developer Mode off), MeasureClient & SensorManager still run
-                        }
-                    })
+                            override fun onError(error: HealthTracker.TrackerError) {
+                                // If SDK_POLICY_ERROR (Developer Mode off), MeasureClient & SensorManager still run
+                            }
+                        })
+                    }
                 }
             }
         }
@@ -163,32 +166,37 @@ class HeartRateTrackerManager(
     }
 
     fun start() {
-        isRunning = true
-        if (!hasHeartRatePermission(context)) {
-            onStatusUpdate("NO PERM")
-            return
+        synchronized(lock) {
+            isRunning = true
+            if (!hasHeartRatePermission(context)) {
+                onStatusUpdate("NO PERM")
+                return
+            }
+            onStatusUpdate("MEASURING")
+            startSensorManagerHr()
+            startHealthServicesMeasureClient()
+            startSamsungSdkTracker()
         }
-        onStatusUpdate("MEASURING")
-        startSensorManagerHr()
-        startHealthServicesMeasureClient()
-        startSamsungSdkTracker()
     }
 
     fun stop() {
-        isRunning = false
-        runCatching { sensorManager.unregisterListener(this) }
-        if (isMeasureCallbackRegistered) {
-            isMeasureCallbackRegistered = false
-            runCatching {
-                HealthServices.getClient(context)
-                    .measureClient
-                    .unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, measureCallback)
+        synchronized(lock) {
+            isRunning = false
+            runCatching { sensorManager.unregisterListener(this) }
+            if (isMeasureCallbackRegistered) {
+                isMeasureCallbackRegistered = false
+                runCatching {
+                    val future = HealthServices.getClient(context)
+                        .measureClient
+                        .unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, measureCallback)
+                    future.addListener({}, { cmd -> cmd.run() })
+                }
             }
+            runCatching { samsungHrTracker?.unsetEventListener() }
+            samsungHrTracker = null
+            runCatching { samsungService?.disconnectService() }
+            samsungService = null
         }
-        runCatching { samsungHrTracker?.unsetEventListener() }
-        samsungHrTracker = null
-        runCatching { samsungService?.disconnectService() }
-        samsungService = null
     }
 
     private fun startSensorManagerHr() {
@@ -214,6 +222,7 @@ class HeartRateTrackerManager(
     }
 
     private fun startHealthServicesMeasureClient() {
+        if (isMeasureCallbackRegistered) return
         runCatching {
             val measureClient = HealthServices.getClient(context).measureClient
             measureClient.registerMeasureCallback(DataType.HEART_RATE_BPM, measureCallback)
@@ -223,6 +232,8 @@ class HeartRateTrackerManager(
 
     private fun startSamsungSdkTracker() {
         runCatching {
+            samsungHrTracker?.unsetEventListener()
+            samsungHrTracker = null
             samsungService?.disconnectService()
             samsungService = HealthTrackingService(
                 samsungConnectionListener,
@@ -233,9 +244,10 @@ class HeartRateTrackerManager(
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
+        if (!isRunning) return
         if (event.sensor.type == Sensor.TYPE_HEART_RATE) {
             val raw = event.values.getOrElse(0) { 0f }
-            if (!raw.isNaN() && raw >= 30f) {
+            if (raw.isFinite() && raw >= 30f) {
                 val bpm = raw.roundToInt().coerceIn(30, 230)
                 onBpmDetected(bpm, "SEN")
             }

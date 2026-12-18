@@ -70,4 +70,38 @@ class GpsAndStravaTest {
         assertTrue(xml.contains("<gpxtpx:hr>151</gpxtpx:hr>"))
         assertTrue(xml.contains("<gpxtpx:cad>89</gpxtpx:cad>"))
     }
+
+    @Test
+    fun parseGpxRouteSupportsLonBeforeLatSelfClosingAndWhitespaceEle() {
+        val messyGpx = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <gpx version="1.1">
+              <trk>
+                <name>Reversed Attr Climb</name>
+                <trkseg>
+                  <trkpt lon="6.0400" lat="45.0600">
+                    <ele>
+                      750.0
+                    </ele>
+                  </trkpt>
+                  <trkpt lon="6.0450" lat="45.0650" />
+                  <trkpt lon='6.0500' lat='45.0700'><ele> 880.5 </ele></trkpt>
+                </trkseg>
+              </trk>
+            </gpx>
+        """.trimIndent()
+
+        val parsed = GpsRouteEngine.parseGpxRoute(messyGpx)
+        assertNotNull(parsed)
+        assertEquals("Reversed Attr Climb", parsed?.name)
+        assertTrue((parsed?.waypoints?.size ?: 0) >= 3)
+        assertEquals(750.0, parsed!!.waypoints.first().ele, 0.1)
+        val midWp = parsed.waypoints.firstOrNull {
+            kotlin.math.abs(it.lat - 45.0650) < 0.0005 && kotlin.math.abs(it.lon - 6.0450) < 0.0005
+        }
+        assertNotNull("Expected middle self-closing trkpt in densified waypoints", midWp)
+        assertEquals(750.0, midWp!!.ele, 0.1) // Inherited elevation when <trkpt/> omitted <ele>
+        assertEquals(880.5, parsed.waypoints.last().ele, 0.1)
+        assertTrue(parsed.totalDistanceMeters > 500f)
+    }
 }

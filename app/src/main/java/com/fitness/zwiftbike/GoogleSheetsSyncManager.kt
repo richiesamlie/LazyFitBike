@@ -1,5 +1,7 @@
 package com.fitness.zwiftbike
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -16,6 +18,23 @@ object GoogleSheetsSyncManager {
 
     val CSV_HEADER = "Timestamp,Date,Route Name,Duration (s),Duration (min),Distance (km),Avg Power (W),Avg W/kg,Max Power (W),Normalized Power (W),Intensity Factor,TSS,Avg Cadence (RPM),Avg HR (BPM),Calories (kcal),Stars Earned,Compliance (%)"
 
+    fun neutralizeSpreadsheetFormula(raw: String): String {
+        val trimmedStart = raw.trimStart { it == ' ' }
+        val firstChar = trimmedStart.firstOrNull() ?: return raw
+        return if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' || firstChar == '\t' || firstChar == '\r') {
+            "'$raw"
+        } else {
+            raw
+        }
+    }
+
+    private fun pruneOldCacheFiles(dir: File, maxKeep: Int = 10) {
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        if (files.size > maxKeep) {
+            files.drop(maxKeep).forEach { runCatching { it.delete() } }
+        }
+    }
+
     private fun buildMetricsList(
         summary: WorkoutSummary,
         routeName: String,
@@ -31,10 +50,14 @@ object GoogleSheetsSyncManager {
         val durationMins = String.format(Locale.US, "%.1f", summary.totalTimeSeconds / 60.0)
         val wPerKg = String.format(Locale.US, "%.2f", summary.avgWatts / riderWeightKg.coerceAtLeast(40f))
 
+        val safeRouteName = neutralizeSpreadsheetFormula(
+            routeName.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        )
+
         return listOf(
             now.toString(),
             dateStr,
-            routeName,
+            safeRouteName,
             summary.totalTimeSeconds.toString(),
             durationMins,
             String.format(Locale.US, "%.2f", distanceKm),
@@ -68,7 +91,7 @@ object GoogleSheetsSyncManager {
             .mapIndexed { index, raw ->
                 if (index == 1 || index == 2) {
                     "\"${raw.replace("\"", "\"\"")}\""
-                } else if (raw.contains(",") || raw.contains("\"") || raw.contains("\n")) {
+                } else if (raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r")) {
                     "\"${raw.replace("\"", "\"\"")}\""
                 } else {
                     raw
@@ -92,8 +115,66 @@ object GoogleSheetsSyncManager {
     ): String {
         return buildMetricsList(summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm)
             .joinToString("\t") { raw ->
-                raw.replace("\t", " ").replace("\n", " ")
+                raw.replace("\t", " ").replace("\r", " ").replace("\n", " ")
             }
+    }
+
+    fun writeCsvAndTsv(
+        context: Context,
+        summary: WorkoutSummary,
+        routeName: String,
+        riderWeightKg: Float,
+        distanceKm: Float = 0f,
+        caloriesKcal: Int = 0,
+        avgRpm: Int = 0,
+        avgBpm: Int = 0
+    ): Pair<File, String> {
+        val dir = File(context.cacheDir, "sheets").apply { mkdirs() }
+        pruneOldCacheFiles(dir, maxKeep = 9)
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val file = File(dir, "LazyFitBike_${timeStamp}.csv")
+
+        val fullCsvContent = "$CSV_HEADER\n${buildCsvRow(summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm)}\n"
+        file.writeText(fullCsvContent, Charsets.UTF_8)
+        val tsv = buildTsvClipboardSnippet(summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm)
+        return file to tsv
+    }
+
+    fun launchShareSheetsCsv(
+        context: Context,
+        file: File,
+        routeName: String,
+        tsv: String
+    ): Boolean {
+        return runCatching {
+            runCatching {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("LazyFitBike Telemetry TSV", tsv))
+            }
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Workout: $routeName")
+                putExtra(Intent.EXTRA_TEXT, "Cycling telemetry log ready for Google Sheets import.")
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+
+            val chooser = Intent.createChooser(sendIntent, "Open in Google Sheets / Drive").apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -111,38 +192,10 @@ object GoogleSheetsSyncManager {
         avgBpm: Int = 0
     ): File? {
         return runCatching {
-            val dir = File(context.cacheDir, "sheets").apply { mkdirs() }
-            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val file = File(dir, "LazyFitBike_${timeStamp}.csv")
-
-            val fullCsvContent = "$CSV_HEADER\n${buildCsvRow(summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm)}\n"
-            file.writeText(fullCsvContent, Charsets.UTF_8)
-
-            runCatching {
-                val tsv = buildTsvClipboardSnippet(summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm)
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("LazyFitBike Telemetry TSV", tsv))
-            }
-
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
+            val (file, tsv) = writeCsvAndTsv(
+                context, summary, routeName, riderWeightKg, distanceKm, caloriesKcal, avgRpm, avgBpm
             )
-
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/csv"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "LazyFitBike Workout: $routeName")
-                putExtra(Intent.EXTRA_TEXT, "Cycling telemetry log ready for Google Sheets import.")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-
-            val chooser = Intent.createChooser(sendIntent, "Open in Google Sheets / Drive").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(chooser)
-            file
+            if (launchShareSheetsCsv(context, file, routeName, tsv)) file else null
         }.getOrNull()
     }
 }

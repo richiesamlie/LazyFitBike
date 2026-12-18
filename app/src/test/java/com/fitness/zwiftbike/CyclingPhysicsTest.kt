@@ -187,4 +187,51 @@ class CyclingPhysicsTest {
         val parts = firstTuple.split(",")
         assertEquals("Each waypoint tuple must have 5 elements [lat, lon, ele, cumDist, bearing]", 5, parts.size)
     }
+
+    @Test
+    fun physicsHandlesNonFiniteInputsAndSmoothsNegativeGradeCoastDown() {
+        val physics = CyclingPhysics()
+        val safeResult = physics.step(
+            dtSeconds = Float.NaN,
+            mode = "ANKLE",
+            rpm = Float.POSITIVE_INFINITY,
+            bpm = -10,
+            gear = 99,
+            overrideGradePercent = Float.NaN
+        )
+        assertTrue(safeResult.speedKmh.isFinite())
+        assertTrue(safeResult.watts >= 0)
+        assertTrue(physics.totalDistanceMeters.isFinite())
+
+        val descentPhysics = CyclingPhysics()
+        repeat(50) {
+            descentPhysics.step(
+                dtSeconds = 0.2f,
+                mode = "ANKLE",
+                rpm = 0f,
+                bpm = 90,
+                gear = 7,
+                overrideGradePercent = -1.0f
+            )
+        }
+        assertTrue("Coast-down speed on -1% grade should advance slightly or remain non-negative", descentPhysics.currentSpeedKmh >= 0f)
+    }
+
+    @Test
+    fun telemetryReceiverRejectsInvalidModesAndNonFiniteRpm() {
+        assertEquals(null, TelemetryReceiver.parsePayload("v1|OTHER|85.0|140|1730100000000"))
+        assertEquals(null, TelemetryReceiver.parsePayload("v1|ANKLE|NaN|140|1730100000000"))
+        assertEquals(null, TelemetryReceiver.parsePayload("v1|ANKLE|85.0|350|1730100000000"))
+        assertNotNull(TelemetryReceiver.parsePayload("v1|WRIST|0.0|152|1730100000000"))
+    }
+
+    @Test
+    fun escapeJsStringLiteralEscapesQuotesNewlinesAndTags() {
+        val escaped = escapeJsStringLiteral("Route 'A'\n<script>alert(\"x\")</script>\\")
+        assertTrue(escaped.contains("\\'"))
+        assertTrue(escaped.contains("\\\""))
+        assertTrue(escaped.contains("\\n"))
+        assertTrue(escaped.contains("\\u003Cscript\\u003E"))
+        assertTrue(escaped.endsWith("\\\\"))
+    }
 }

@@ -20,6 +20,7 @@ scratch/
 *.jks
 *.keystore
 keystore/
+keystore.properties
 *.key
 *.p12
 *.pfx
@@ -29,3 +30,5 @@ keystore/
 **/.next/
 **/.vercel/
 **/next-env.d.ts
+**/tsconfig.tsbuildinfo
+.kotlin/

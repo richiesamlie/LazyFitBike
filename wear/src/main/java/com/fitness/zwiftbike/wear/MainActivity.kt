@@ -1,10 +1,7 @@
 package com.fitness.zwiftbike.wear
 
-import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -31,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,52 +41,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.google.android.gms.wearable.ChannelClient
-import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.launch
-import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Samsung Galaxy Watch 4 circular UI with inscribed safe octagon layout,
- * direct GitHub OTA updater, and Bluetooth ChannelClient APK relay receiver.
+ * Samsung Galaxy Watch 4 circular UI with inscribed safe octagon layout
+ * and direct GitHub OTA updater.
  */
 class MainActivity : ComponentActivity() {
-
-    private var incomingWatchApkFile: File? = null
-
-    private val channelCallback = object : ChannelClient.ChannelCallback() {
-        override fun onChannelOpened(channel: ChannelClient.Channel) {
-            if (channel.path == WatchGithubUpdater.WATCH_APK_CHANNEL_PATH) {
-                val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
-                val destFile = File(updatesDir, "LazyFitBike-watch-bt.apk")
-                incomingWatchApkFile = destFile
-                WatchGithubUpdater.statusFlow.value = "Receiving BT APK..."
-                Wearable.getChannelClient(this@MainActivity)
-                    .receiveFile(channel, Uri.fromFile(destFile), false)
-            }
-        }
-
-        override fun onInputClosed(
-            channel: ChannelClient.Channel,
-            closeReason: Int,
-            appSpecificErrorCode: Int
-        ) {
-            if (channel.path == WatchGithubUpdater.WATCH_APK_CHANNEL_PATH) {
-                val readyFile = incomingWatchApkFile
-                if (readyFile != null && readyFile.exists() && readyFile.length() > 0L) {
-                    WatchGithubUpdater.statusFlow.value = "BT APK Ready: Install"
-                    val msg = WatchGithubUpdater.promptInstallWatchApk(this@MainActivity, readyFile)
-                    WatchGithubUpdater.statusFlow.value = msg
-                }
-            }
-        }
-    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -109,13 +75,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         checkAndRequestPermissions()
 
-        runCatching {
-            Wearable.getChannelClient(this).registerChannelCallback(channelCallback)
-        }
         if (WatchGithubUpdater.statusFlow.value == "OTA Update") {
             WatchGithubUpdater.statusFlow.value = "${WatchGithubUpdater.resolveInstalledVersion(this)} OTA"
         }
@@ -123,6 +85,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val workoutState by SensorWorkoutService.state.collectAsState()
             val updateStatus by WatchGithubUpdater.statusFlow.collectAsState()
+
+            LaunchedEffect(workoutState.isActive) {
+                if (workoutState.isActive) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
             WatchSensorScreen(
                 state = workoutState,
                 updateStatus = updateStatus,
@@ -146,18 +117,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun triggerWatchOtaUpdate() {
-        val existingBtFile = incomingWatchApkFile
-        if (existingBtFile != null && existingBtFile.exists() && existingBtFile.length() > 0L) {
-            WatchGithubUpdater.statusFlow.value = WatchGithubUpdater.promptInstallWatchApk(this, existingBtFile)
-            return
-        }
+        val existingBtFile = WatchGithubUpdater.pendingBtApkFile
         lifecycleScope.launch {
+            if (existingBtFile != null && WatchGithubUpdater.hasValidApkZipHeader(existingBtFile)) {
+                WatchGithubUpdater.statusFlow.value = WatchGithubUpdater.promptInstallWatchApk(
+                    this@MainActivity,
+                    existingBtFile
+                )
+                return@launch
+            }
             val downloaded = WatchGithubUpdater.downloadLatestWatchApkFromGithub(
                 context = this@MainActivity,
                 onStatus = { status -> WatchGithubUpdater.statusFlow.value = status }
             )
             if (downloaded != null) {
-                incomingWatchApkFile = downloaded
+                WatchGithubUpdater.pendingBtApkFile = downloaded
                 val res = WatchGithubUpdater.promptInstallWatchApk(this@MainActivity, downloaded)
                 WatchGithubUpdater.statusFlow.value = res
             }
@@ -176,18 +150,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    override fun onDestroy() {
-        runCatching {
-            Wearable.getChannelClient(this).unregisterChannelCallback(channelCallback)
-        }
-        super.onDestroy()
-    }
 }
 
 private val BgPureBlack = Color(0xFF000000)
 private val SurfaceZinc = Color(0xFF13221A)
-private val BorderZinc = Color(0xFF1E3328)
+private val BorderZinc = Color(0xFF4F735E)
 private val TextWhite = Color(0xFFF4F7F2)
 private val TextMutedZinc = Color(0xFFA9BDB0)
 private val AccentLime = Color(0xFFC8F04A)
@@ -200,7 +167,7 @@ private val Zone1Gray = Color(0xFF94A3B8)
 private val Zone2Blue = Color(0xFF38BDF8)
 private val Zone3Green = Color(0xFF34D399)
 private val Zone4Amber = Color(0xFFFBBF24)
-private val Zone5Red = Color(0xFFF43F5E)
+private val Zone5Red = Color(0xFFFB7185)
 
 private fun watchHrZone(bpm: Int, maxHr: Int): Int {
     if (bpm <= 0) return 1
@@ -353,7 +320,9 @@ fun WatchSensorScreen(
                         text = modeText,
                         color = AccentLime,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -399,13 +368,16 @@ fun WatchSensorScreen(
                     fontSize = 42.sp,
                     fontWeight = FontWeight.Black,
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
                     modifier = Modifier.clickable { isStealthBatterySaver = true }
                 )
                 Text(
                     text = "$primaryUnit · ECO",
                     color = if (state.bpm > 0 || state.rpm >= 5f) primaryColor else TextMutedZinc,
                     fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
 
                 if (state.isWorkoutActive && state.targetRpm > 0) {
@@ -414,6 +386,8 @@ fun WatchSensorScreen(
                         color = AccentLime,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = TabularStyle
                     )
                 }
@@ -424,19 +398,20 @@ fun WatchSensorScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val hrPillColor = if (state.bpm > 0) watchZoneColor(activeHrZone) else SignalRose
+                    val hrNeedsPerm = state.hrStatus == "NO PERM"
+                    val hrPillColor = if (state.bpm > 0) watchZoneColor(activeHrZone) else if (hrNeedsPerm) SignalRose else TextMutedZinc
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(SurfaceZinc)
-                            .border(1.dp, if (state.bpm > 0) hrPillColor else BorderZinc, RoundedCornerShape(8.dp))
-                            .clickable { onRequestPermissions() }
+                            .border(1.dp, if (state.bpm > 0) hrPillColor else if (hrNeedsPerm) SignalRose else BorderZinc, RoundedCornerShape(8.dp))
+                            .let { mod -> if (hrNeedsPerm) mod.clickable { onRequestPermissions() } else mod }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         val secondaryLabel = if (state.mode == "ANKLE") {
                             val hrDisplay = when {
                                 state.bpm > 0 -> "${state.bpm} Z$activeHrZone"
-                                state.hrStatus == "NO PERM" -> "ALLOW"
+                                hrNeedsPerm -> "ALLOW"
                                 state.isActive -> "WAIT.."
                                 else -> "0 BPM"
                             }
@@ -449,25 +424,37 @@ fun WatchSensorScreen(
                             style = TabularStyle,
                             color = hrPillColor,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+
+                    val isUpdateError = updateStatus.startsWith("Install err") ||
+                        updateStatus.startsWith("HTTP ") ||
+                        updateStatus.contains("Offline") ||
+                        updateStatus.contains("corrupted") ||
+                        updateStatus.contains("incomplete") ||
+                        updateStatus.contains("Invalid")
+                    val updateColor = if (isUpdateError) SignalRose else AccentLime
 
                     // Direct GitHub OTA Update Trigger Pill
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(SurfaceZinc)
-                            .border(1.dp, AccentLime, RoundedCornerShape(8.dp))
+                            .border(1.dp, updateColor, RoundedCornerShape(8.dp))
                             .clickable { onTriggerGithubUpdate() }
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
                             text = updateStatus,
                             style = TabularStyle,
-                            color = AccentLime,
+                            color = updateColor,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

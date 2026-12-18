@@ -14,7 +14,7 @@ The visual system across all three targets follows the LangkahFit-inspired Deep 
 | :--- | :--- | :--- | :--- |
 | `:app` | Android (Kotlin, Jetpack Compose, Three.js WebGL) | `minSdk 26`, `targetSdk 36` | 3D cycling world, physics engine, GPS map & route builder, structured workouts, cloud sync, OTA relay |
 | `:wear` | Wear OS (Kotlin, Compose, Samsung Health Sensor SDK 1.4.1) | `minSdk 30`, `targetSdk 36` | 10 Hz ankle gyro cadence estimation, optical heart rate tracking, haptics, Bluetooth & Wi-Fi UDP streaming |
-| `spectator-web` | Web (Next.js 14, React 18, TypeScript) | Node.js / Vercel | Live 1 Hz telemetry cockpit, zone gauges, elevation track canvas, and spectator cheer engine |
+| `spectator-web` | Web (Next.js 16, React 19, TypeScript) | Node.js / Vercel | Live 1 Hz telemetry cockpit, zone gauges, live history canvas, and spectator cheer engine |
 
 ## Android Phone 3D Cockpit (`:app`)
 
@@ -31,18 +31,17 @@ The visual system across all three targets follows the LangkahFit-inspired Deep 
 - **2-Tap Custom Route Builder**: Tap two points on the interactive map to generate a road route with loading and error/retry states. Queries **Google Maps Routes API v2** (`travelMode=BICYCLE`) and **Google Maps Elevation API** (`solution_id=gmp_git_agentskills_v1`) when an API key is set, and falls back to **OSRM** online road routing.
 - **Live Location & `.GPX` Import**: Supports `Locate GPS` / `My GPS` hardware positioning (with network IP geolocation fallback indoors) and importing external `.GPX` track files.
 
-### Structured Workouts & Gemini AI Coach (`WorkoutEngine.kt`, `GeminiCoachEngine.kt`)
+### Structured Workouts & Workout Coach (`WorkoutEngine.kt`, `WorkoutCoachEngine.kt`)
 - **Workout Library & `.ZWO` Import**: Includes 5 built-in workouts (*FTP Ramp Test*, *Sweet Spot 2x20 min*, *30/30 VO2 Max Attacks*, *Threshold Over-Unders*, and *Active Recovery Spin*) plus `.ZWO` (Zwift Workout XML) file import.
 - **Live Interval Execution**: Displays active interval countdowns, target wattage and cadence guidance, `+/- 5%` intensity bias controls (up to `+/- 50%`), low-latency audio countdown beeps (`WorkoutTonePlayer.kt`), step compliance stars, and Coggan metrics (Normalized Power, Intensity Factor, and Training Stress Score).
 - **Automated Ramp Test Detection**: Detects exhaustion during the *FTP Ramp Test* and updates rider FTP on the phone and synced watch profile.
-- **Gemini AI Coach (`GeminiCoachEngine.kt`)**: Produces live pacing cues for cadence grinding, cardiac drift, recovery ceiling overshoot, and drafting; turns natural-language prompts into structured Coggan intervals; and generates a post-ride physiological summary.
+- **Workout Coach (`WorkoutCoachEngine.kt`)**: Produces rule-based live pacing cues for cadence grinding, cardiac drift relative to rider Max HR, recovery ceiling overshoot, and drafting; builds structured interval sessions from prompts in the Smart Workout Builder; and generates a post-ride Ride Debrief.
 
 ### Cloud Sync, Social Cards, & OTA Updates
 - **Strava & `.GPX` Recording (`StravaSyncManager.kt`)**: Records 1 Hz GPS trackpoints (`lat`, `lon`, `ele`, `time`) with Garmin `TrackPointExtension v1` (`<power>`, `<gpxtpx:hr>`, `<gpxtpx:cad>`) for direct upload to Strava (`POST /api/v3/uploads`) or Android Share Sheet export.
-- **Google Workspace Sync**: Schedules structured workouts into **Google Calendar** (`GoogleCalendarSyncManager.kt`), formats RFC 4180 `.CSV` and `.TSV` telemetry for **Google Sheets** (`GoogleSheetsSyncManager.kt`), and exports `.gpx`, `.csv`, and `.zwo` backups to **Google Drive** (`GoogleDriveSyncManager.kt`).
+- **Google Workspace Sync**: Schedules structured workouts into **Google Calendar** (`GoogleCalendarSyncManager.kt`), formats RFC 4180 `.CSV` and `.TSV` telemetry (with spreadsheet formula neutralization) for **Google Sheets** (`GoogleSheetsSyncManager.kt`), and exports `.gpx`, `.csv`, and `.zwo` backups to **Google Drive** (`GoogleDriveSyncManager.kt`).
 - **Social Story Cards (`CanvaShareCardGenerator.kt`)**: Renders `1080x1920` (9:16) ride summary graphics with Normalized Power, TSS, Intensity Factor, ride stats, and elevation profile for Instagram, Strava, or Canva.
-- **Firebase Integration (`FirebaseConfig.kt`)**: Supports Remote Config physics overrides (`cda_aero`, `crr_rolling`, `air_density_rho`, `drafting_factor`, `trainer_difficulty`), Ghost Rider JSON serialization for Cloud Firestore, and Crashlytics diagnostic breadcrumbs.
-- **In-App GitHub OTA Updater (`GithubUpdater.kt`)**: Inspects `richiesamlie/LazyFitBike` GitHub Releases, downloads and installs Phone APKs, and relays Watch APKs over Bluetooth `ChannelClient` (`/lazyfitbike/watch_apk_update`).
+- **In-App GitHub OTA Updater (`GithubUpdater.kt`)**: Inspects `richiesamlie/LazyFitBike` GitHub Releases, validates HTTPS GitHub download hosts and SHA-256 digests when provided, installs Phone APKs, and relays Watch APKs over Bluetooth `ChannelClient` (`/lazyfitbike/watch_apk_update`).
 
 ## Samsung Galaxy Watch 4 Companion (`:wear`)
 
@@ -66,7 +65,7 @@ LazyFitBike/
 ├── app/                                # Android phone 3D cockpit module (:app)
 │   └── src/main/assets/world3d.html    # Three.js daylight world, IK cyclist, and CyclOSM map
 ├── wear/                               # Galaxy Watch 4 Wear OS companion module (:wear)
-├── spectator-web/                      # Next.js 14 live spectator web app (Vercel-ready)
+├── spectator-web/                      # Next.js 16 live spectator web app (Vercel-ready)
 ├── DESIGN.md                           # LangkahFit-inspired Deep Forest Ink + Electric Lime spec
 ├── gradle.properties                   # Single Source of Truth (appVersionCode, appVersionName)
 └── build.gradle.kts                    # Root Gradle config and version bump tasks
@@ -81,7 +80,7 @@ Run unit tests and build debug APKs for both modules:
 .\gradlew.bat :app:testDebugUnitTest :wear:testDebugUnitTest :app:assembleDebug :wear:assembleDebug
 ```
 
-Build R8-minified release APKs (configured via `gradle.properties` and `keystore/` or environment secrets):
+Build R8-minified release APKs (configured via `gradle.properties` and gitignored `keystore.properties` or environment secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`):
 
 ```powershell
 .\gradlew.bat :app:assembleRelease :wear:assembleRelease
@@ -114,4 +113,4 @@ npx vercel
 ```
 
 ### Automated GitHub Releases
-Pushing to `main`, pushing a `v*` tag, or dispatching `.github/workflows/release-apk.yml` runs `:app:testDebugUnitTest`, `:wear:testDebugUnitTest`, `:app:assembleRelease`, and `:wear:assembleRelease`, then uploads `LazyFitBike-phone.apk` and `LazyFitBike-watch.apk` to the matching GitHub Release.
+Pushing to `main`, pushing a `v*` tag, or dispatching `.github/workflows/release-apk.yml` verifies `spectator-web` (`tsc --noEmit`, `npm test`, `npm run build`), runs `:app:testDebugUnitTest`, `:wear:testDebugUnitTest`, `:app:lintDebug`, and `:wear:lintDebug`, builds signed release APKs for phone and watch, and uploads `LazyFitBike-phone.apk` and `LazyFitBike-watch.apk` to the matching GitHub Release.

@@ -14,15 +14,15 @@ data class AthleteCoachTelemetry(
     val stepRemainingSec: Int,
     val stepName: String,
     val slopeGradePercent: Float,
-    val isDrafting: Boolean
+    val isDrafting: Boolean,
+    val maxHr: Int = 190
 )
 
 /**
- * AI Cycling Coach engine leveraging Gemini sports science heuristics
- * for real-time adaptive pacing cues, conversational workout synthesis,
- * and post-ride physiological debriefs.
+ * Rule-based cycling coach engine providing real-time pacing cues,
+ * structured interval synthesis from workout prompts, and post-ride Coggan debriefs.
  */
-object GeminiCoachEngine {
+object WorkoutCoachEngine {
 
     /**
      * Generates a context-aware, real-time coaching cue based on current athletic telemetry.
@@ -36,8 +36,10 @@ object GeminiCoachEngine {
             return "In the slipstream! Drafting bonus active (-25% aero drag). Maintain steady power."
         }
 
-        // 2. High Cardiac Strain Warning (approaching maximal threshold)
-        if (telemetry.currentBpm >= 185) {
+        // 2. High Cardiac Strain Warning (95% of rider max HR)
+        val safeMaxHr = telemetry.maxHr.coerceIn(130, 230)
+        val hrCeiling = (safeMaxHr * 0.95f).roundToInt()
+        if (telemetry.currentBpm >= hrCeiling) {
             return "Heart rate near ceiling (${telemetry.currentBpm} BPM). Focus on relaxed breathing and fluid pedal strokes."
         }
 
@@ -84,13 +86,17 @@ object GeminiCoachEngine {
      * Translates concepts like "sweet spot", "VO2 max", "intervals", and durations into Coggan steps.
      */
     fun synthesizeWorkoutFromPrompt(prompt: String, ftpWatts: Int): Workout {
-        val lower = prompt.lowercase()
-        val durationMins = Regex("""(\d+)\s*(?:min|minute)""").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 45
+        val cleanPrompt = prompt.replace(Regex("""[\r\n\t]+"""), " ").trim()
+            .ifEmpty { "45 min sweet spot session" }
+            .take(64)
+        val lower = cleanPrompt.lowercase(Locale.US)
+        val durationMins = (Regex("""(\d+)\s*(?:min|minute)""").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 45)
+            .coerceIn(15, 180)
 
         val steps = mutableListOf<WorkoutStep>()
         var idx = 0
 
-        // Warmup: 5 minutes @ 50%
+        // Warmup: 15% of total duration (3-8 minutes) @ 50%
         val warmupDuration = (durationMins * 0.15f).roundToInt().coerceIn(3, 8) * 60
         steps.add(
             WorkoutStep(
@@ -105,7 +111,6 @@ object GeminiCoachEngine {
 
         val isVo2 = lower.contains("vo2") || lower.contains("attack") || lower.contains("burst")
         val isThreshold = lower.contains("threshold") || lower.contains("ftp") || lower.contains("over-under")
-        val isSweetSpot = lower.contains("sweet") || lower.contains("tempo") || (!isVo2 && !isThreshold)
 
         val mainDurationSec = (durationMins * 60) - warmupDuration - 300 // Reserve 5 min cooldown
 
@@ -206,11 +211,11 @@ object GeminiCoachEngine {
             )
         )
 
-        val totalSec = steps.sumOf { it.durationSeconds }
+        val totalSec = steps.sumOf { it.durationSeconds.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         return Workout(
-            id = "gemini_ai_${System.currentTimeMillis()}",
-            name = "AI: $prompt",
-            description = "Intelligently synthesized session adapted for FTP ${ftpWatts}W ($durationMins min total).",
+            id = "custom_coach_${System.currentTimeMillis()}",
+            name = "Custom: $cleanPrompt",
+            description = "Structured session adapted for FTP ${ftpWatts}W ($durationMins min).",
             category = WorkoutType.CUSTOM,
             totalDurationSeconds = totalSec,
             steps = steps
@@ -218,7 +223,7 @@ object GeminiCoachEngine {
     }
 
     /**
-     * Produces a personalized post-ride physiological analysis and recovery recommendation.
+     * Produces a post-ride physiological analysis and recovery recommendation from Coggan metrics.
      */
     fun generatePostRideDebrief(summary: WorkoutSummary, riderWeightKg: Float): String {
         val wPerKg = summary.normalizedPowerWatts / riderWeightKg.coerceAtLeast(40f)
@@ -228,7 +233,7 @@ object GeminiCoachEngine {
 
         when {
             summary.tss >= 100 -> {
-                sb.append("Epic training dose (TSS ${summary.tss}). Expect substantial glycogen depletion; plan a 48-hour recovery window with high carbohydrate refuel.")
+                sb.append("High training dose (TSS ${summary.tss}). Expect substantial glycogen depletion; plan a 48-hour recovery window with carbohydrate refuel.")
             }
             summary.tss >= 60 -> {
                 sb.append("Solid threshold stimulus (TSS ${summary.tss}). Optimal adaptation trigger. Rest or light active spin tomorrow.")
